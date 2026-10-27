@@ -14,6 +14,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { renderLine } from "./format.ts";
 import { createState, endParentResponse, noteChild, noteDelta, rates, totals, type MeterState } from "./state.ts";
+import { registerTorogozUsageSource } from "./usage-source.ts";
 
 const WIDGET_KEY = "pi-meter";
 const TICK_MS = 250;
@@ -69,6 +70,13 @@ export default function meterExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, next) => {
 		ctx = next;
+		// Bridge GET /v1/usage into /gentle:usage; re-registering per session is
+		// the documented no-op-replace pattern.
+		try {
+			registerTorogozUsageSource(pi.events);
+		} catch {
+			// A usage source must never take the session down.
+		}
 		paint(true);
 	});
 
