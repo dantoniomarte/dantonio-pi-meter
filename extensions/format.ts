@@ -58,12 +58,16 @@ export interface MeterView {
 
 /**
  * One line, dim, stable width for a given set of numbers.
- * Example: `in 12.4k · out 3.1k · cacheR 80k · cacheW 1.2k · 42 tok/s · avg 31 · +2 sa`
+ * Example: `in 93.6k · out 3.1k · cacheR 80k · cacheW 1.2k · 42 tok/s · avg 31 · +2 sa`
+ *
+ * `in` is the full prompt volume (uncached + cacheRead + cacheWrite), the same
+ * number /session-info prints as Input; cacheR/cacheW are its cached split.
  */
 export function renderLine(view: MeterView): string {
 	const { totals } = view;
+	const promptVolume = totals.input + totals.cacheRead + totals.cacheWrite;
 	const parts = [
-		`in ${compact(totals.input)}`,
+		`in ${compact(promptVolume)}`,
 		`out ${compact(totals.output)}`,
 		`cacheR ${compact(totals.cacheRead)}`,
 		`cacheW ${compact(totals.cacheWrite)}`,

@@ -12,8 +12,18 @@
 
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { renderLine } from "./format.ts";
-import { createState, endParentResponse, noteChild, noteDelta, rates, totals, type MeterState } from "./state.ts";
+import { addUsage, renderLine } from "./format.ts";
+import {
+	createState,
+	dropChild,
+	endParentResponse,
+	foldEntries,
+	noteChild,
+	noteDelta,
+	rates,
+	totals,
+	type MeterState,
+} from "./state.ts";
 import { registerTorogozUsageSource } from "./usage-source.ts";
 
 const WIDGET_KEY = "pi-meter";
@@ -24,9 +34,15 @@ interface AssistantEvent {
 	assistantMessageEvent?: { type?: string; delta?: string };
 }
 
+interface CompactEvent {
+	compactionEntry?: { usage?: Partial<MeterState["parent"]> };
+}
+
+const CHILD_METRICS_EVENT = "gentle:runtime-metrics:child/v1";
+const CHILD_METRICS_REVOKED = "gentle:runtime-metrics:revoked/v1";
+
 export default function meterExtension(pi: ExtensionAPI): void {
 	const state = createState();
-	const seenChildren = new Set<string>();
 	let ctx: ExtensionContext | undefined;
 	let cached = "";
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -77,6 +93,13 @@ export default function meterExtension(pi: ExtensionAPI): void {
 		} catch {
 			// A usage source must never take the session down.
 		}
+		// A resumed or reloaded session must start from its full history, not
+		// from the moment this process came up.
+		try {
+			foldEntries(state, ctx.sessionManager.getEntries());
+		} catch {
+			// Bootstrap is best-effort; live events still accrue.
+		}
 		paint(true);
 	});
 
@@ -91,14 +114,35 @@ export default function meterExtension(pi: ExtensionAPI): void {
 
 	pi.on("message_end", async (event) => {
 		const update = event as AssistantEvent;
-		if (update.message?.role !== "assistant") return;
-		stopTick();
-		endParentResponse(state, update.message.usage, Date.now());
-		paint(true);
+		if (update.message?.role === "assistant") {
+			stopTick();
+			endParentResponse(state, update.message.usage, Date.now());
+			paint(true);
+			return;
+		}
+		// Summary tool results carry their own usage in canonical totals.
+		if (update.message?.role === "toolResult" && update.message.usage) {
+			addUsage(state.parent, update.message.usage);
+			paint(true);
+		}
 	});
 
-	pi.events?.on?.("gentle:runtime-metrics:child/v1", (value: unknown) => {
-		if (noteChild(state, value, seenChildren)) paint(true);
+	// A fresh compaction's summary tokens land as a compaction entry in the
+	// session file; fold them as they happen so the line stays reconciled.
+	pi.on("session_compact", async (event) => {
+		const entry = (event as CompactEvent).compactionEntry;
+		if (entry?.usage) {
+			addUsage(state.parent, entry.usage);
+			paint(true);
+		}
+	});
+
+	pi.events?.on?.(CHILD_METRICS_EVENT, (value: unknown) => {
+		if (noteChild(state, value)) paint(true);
+	});
+
+	pi.events?.on?.(CHILD_METRICS_REVOKED, (taskId: unknown) => {
+		if (typeof taskId === "string" && dropChild(state, taskId)) paint(true);
 	});
 
 	pi.on("session_shutdown", async () => {
