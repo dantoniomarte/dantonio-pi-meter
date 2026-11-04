@@ -14,6 +14,7 @@
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { addUsage, renderLine } from "./format.ts";
+import { registerTorogozUsageSource } from "./usage-source.ts";
 import {
 	createState,
 	dropChild,
@@ -92,6 +93,13 @@ export default function meterExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, next) => {
 		ctx = next;
+		// Bridge GET /v1/usage into /gentle:usage; re-registering per session is
+		// the documented no-op-replace pattern.
+		try {
+			registerTorogozUsageSource(pi.events);
+		} catch {
+			// A usage source must never take the session down.
+		}
 		// A resumed or reloaded session must start from its full history, not
 		// from the moment this process came up.
 		try {

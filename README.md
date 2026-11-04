@@ -44,6 +44,21 @@ answers "how fast do my subagents finish work", not "how fast does the model
 decode". The relay may omit `cacheWrite`; an absent field renders as 0, never
 as a guess.
 
+## Usage panel (alt+u / `/gentle:usage`)
+
+The extension also registers torogoz as a shell usage source, backed by
+`GET https://api.torogozrouter.com/v1/usage`. The panel shows one provider line
+with the account and 7-day totals on the plan text, plus a real metered window
+(`used/limit`, reset at period end) for every model whose allowance is
+`limited`. Unlimited models never draw a fake percentage — an unlimited plan
+shows its consumption as text, exactly because the panel can only meter
+percentages.
+
+The panel lists torogoz when the session targets it: the active provider or
+any provider named by the active profile's subagent routing. Press `r` inside
+the panel to refresh; refreshes also run at session start and at most every
+five minutes after a turn.
+
 ## Install
 
 ```bash
