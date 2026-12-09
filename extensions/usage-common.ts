@@ -59,7 +59,11 @@ export function safeLabel(value: unknown, max = 48): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const cleaned = value.replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim();
 	if (cleaned.length === 0) return undefined;
-	return cleaned.length <= max ? cleaned : cleaned.slice(0, max - 1) + "…";
+	// Truncate by code points: a UTF-16 slice can split a surrogate pair and
+	// emit a lone surrogate into display text.
+	const points = Array.from(cleaned);
+	if (points.length <= max) return cleaned;
+	return points.slice(0, max - 1).join("") + "…";
 }
 
 /** ISO 8601 string (or epoch milliseconds) to epoch milliseconds, else null. */

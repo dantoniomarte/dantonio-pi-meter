@@ -61,7 +61,47 @@ function isHttpUrl(value: unknown, allowInsecure = false): value is string {
 	}
 }
 
-/** Parse and validate the settings blob; malformed entries are dropped. */
+/**
+ * allowInsecure is a LAN-gateway escape hatch, not a public-plaintext permit:
+ * plaintext http is honored only for loopback and RFC1918 hosts.
+ */
+function isPrivateHost(url: string): boolean {
+	try {
+		const hostname = new URL(url).hostname;
+		if (hostname === "localhost" || hostname === "::1" || hostname.endsWith(".localhost")) return true;
+		if (hostname.startsWith("127.")) return true;
+		const match = hostname.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+		if (!match) return false;
+		const first = Number(match[1]);
+		const second = Number(match[2]);
+		if (first === 10) return true;
+		if (first === 172 && second >= 16 && second <= 31) return true;
+		if (first === 192 && second === 168) return true;
+		return false;
+	} catch {
+		return false;
+	}
+}
+
+/** One warn per dropped row: a silently emptied panel is a config error nobody sees. */
+function warnDropped(provider: string, reason: string): void {
+	console.warn(`[dantonio-pi-meter] dropped usage provider "${provider}": ${reason}`);
+}
+
+/** Validate one settings row; a string answer is the reason the row is dropped. */
+function validateRow(row: Record<string, unknown>): string | undefined {
+	if (typeof row.provider !== "string" || row.provider.length === 0 || row.provider.length > 64) return "invalid or missing provider name";
+	const allowInsecure = row.allowInsecure === true;
+	if (typeof row.url !== "string" || !isHttpUrl(row.url, allowInsecure)) {
+		if (typeof row.url === "string" && /^http:\/\//i.test(row.url) && !allowInsecure) return "plaintext http:// url (set allowInsecure for a LAN gateway)";
+		return "missing, malformed or oversized url (or embedded credentials)";
+	}
+	if (/^http:\/\//i.test(row.url) && !isPrivateHost(row.url)) return "allowInsecure covers only private/loopback hosts";
+	if (typeof row.style !== "string" || !Object.hasOwn(STYLES, row.style)) return "unknown style";
+	return undefined;
+}
+
+/** Parse and validate the settings blob; malformed entries are dropped with a diagnostic. */
 export function customUsageProviders(raw: unknown): CustomUsageProviderConfig[] {
 	if (!raw || typeof raw !== "object") return [];
 	const providers = (raw as Record<string, unknown>).usageProviders;
@@ -69,15 +109,23 @@ export function customUsageProviders(raw: unknown): CustomUsageProviderConfig[] 
 	const seen = new Set<string>();
 	const parsed: CustomUsageProviderConfig[] = [];
 	for (const entry of providers) {
-		if (!entry || typeof entry !== "object") continue;
+		if (!entry || typeof entry !== "object") {
+			warnDropped("(unnamed)", "entry is not an object");
+			continue;
+		}
 		const row = entry as Record<string, unknown>;
-		if (typeof row.provider !== "string" || row.provider.length === 0 || row.provider.length > 64) continue;
-		const allowInsecure = row.allowInsecure === true;
-		if (!isHttpUrl(row.url, allowInsecure)) continue;
-		if (typeof row.style !== "string" || !Object.hasOwn(STYLES, row.style)) continue;
-		if (seen.has(row.provider)) continue;
-		seen.add(row.provider);
-		parsed.push({ provider: row.provider, url: row.url, style: row.style as CustomUsageStyle, allowInsecure });
+		const reason = validateRow(row);
+		if (reason !== undefined) {
+			warnDropped(typeof row.provider === "string" && row.provider.length > 0 ? row.provider : "(unnamed)", reason);
+			continue;
+		}
+		const provider = row.provider as string;
+		if (seen.has(provider)) {
+			warnDropped(provider, "duplicate provider name");
+			continue;
+		}
+		seen.add(provider);
+		parsed.push({ provider, url: row.url as string, style: row.style as CustomUsageStyle, allowInsecure: row.allowInsecure === true });
 	}
 	return parsed;
 }
