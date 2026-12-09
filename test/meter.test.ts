@@ -221,10 +221,17 @@ test("MeterView no longer carries a subagent rate", () => {
 	assert.deepEqual(view.totals, zero);
 });
 
-test("the count-only marker is stable across renders", () => {
+test("the count-only marker renders the exact settled line", () => {
+	// The whole line is asserted literally: a self-comparison passes even when
+	// the renderer drops the marker, the separators or the dashes. Expected
+	// string derived from format.ts: zero totals print as `0`, an unmeasurable
+	// rate prints as the dash, and settled subagents as `+N sa`.
+	const expected = "in 0 · out 0 · cacheR 0 · cacheW 0 · – tok/s · avg – · +2 sa";
 	const view: MeterView = { totals: zero, subagents: 2 };
-	assert.equal(renderLine(view), renderLine(view));
-	assert.equal(renderLine({ totals: zero, subagents: 2 }), renderLine({ totals: zero, subagents: 2 }));
+	assert.equal(renderLine(view), expected);
+	// A distinct object with the same numbers renders the same line: the line is
+	// a pure function of the view's values, never of its identity.
+	assert.equal(renderLine({ totals: zero, subagents: 2 }), expected);
 });
 
 test("foldEntries seeds parent totals from a resumed session's entries", () => {

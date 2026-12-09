@@ -132,15 +132,19 @@ test("a persisted tombstone drops the child's timing too", () => {
 
 test("foldChildEntries restores child timing from persisted snapshots", () => {
 	const state = createState();
-	foldChildEntries(state, [
+	const folded = foldChildEntries(state, [
 		childEntry("t1", { output: 150, wallMs: 3_000, timingMs: 3_000, timedOutput: 150 }),
 		childEntry("t2", { output: 40 }), // untimed child persists no timing fields
 	]);
+	// Every snapshot in the stream is folded, not just the first one.
+	assert.equal(folded, 2);
 	assert.equal(state.childTimingMs, 3_000);
 	assert.equal(state.childTimedOutput, 150);
-	// Combined average over parent timing restored by foldTimingEntries + child timing.
-	foldChildEntries(state, []);
-	assert.equal(state.childTimingMs, 3_000);
+	// Both children land: the untimed child's tokens still count while its
+	// absent timing contributes no time, so avg stays over the timed subset
+	// (150 timed output tokens over 3 measured seconds).
+	assert.equal(totals(state).output, 190);
+	assert.equal(rates(state, 0).average, 50);
 });
 
 test("malformed persisted timing values are ignored, tokens still count", () => {

@@ -10,7 +10,6 @@
 // recorded in odd/tasks/audit-fixes.md are the regressions it locks down.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import meterExtension from "../extensions/meter.ts";
@@ -322,7 +321,7 @@ test("the first session_start restores the session exactly once", async () => {
 	assert.match(line, /avg 35/, line);
 });
 
-// --- 5. terminal cleanup above the agent-home guard -----------------------
+// --- 5. terminal cleanup --------------------------------------------------
 
 test("a non-running status with an unseen spelling ends the child tail", async () => {
 	const host = createHost();
@@ -338,21 +337,23 @@ test("a non-running status with an unseen spelling ends the child tail", async (
 	assert.equal(host.scheduler.running, false);
 });
 
-test("terminal-status cleanup runs above the agent-home guard", () => {
-	// Ordering is asserted statically: a tracked tail implies a resolved agent
-	// home, so the guard is unreachable from behavior exactly when an early
-	// status event is the one that must clean up.
-	const source = readFileSync(new URL("../extensions/meter.ts", import.meta.url), "utf8");
-	const start = source.indexOf("pi.events?.on?.(CHILD_STATUS_EVENT");
-	const end = source.indexOf("pi.events?.on?.(CHILD_METRICS_EVENT");
-	assert.ok(start >= 0, "the child status subscription must exist");
-	assert.ok(end > start, "the child metrics subscription must follow it");
-	const handler = source.slice(start, end);
-	const untrackAt = handler.indexOf("tails.untrack(");
-	const guardAt = handler.indexOf("agentHome === undefined");
-	assert.ok(untrackAt >= 0, "the status handler must untrack dead tails");
-	assert.ok(guardAt >= 0, "tracking must stay guarded on a resolved agent home");
-	assert.ok(untrackAt < guardAt, "untrack must run before the agent-home guard");
+test("a terminal status untracks exactly the settled child's tail", async () => {
+	const host = createHost();
+	await host.sessionStart();
+	host.status("task-1", "running");
+	host.status("task-2", "running");
+	assert.equal(host.scheduler.running, true, "running children must start the tail cadence");
+
+	// The cadence runs only while a child is tracked, so the scheduler is the
+	// observable form of "the tail is gone". task-2 must survive task-1's
+	// settle: untracking the wrong id would leave both tails behind.
+	host.status("task-1", "completed");
+	host.scheduler.beat();
+	assert.equal(host.scheduler.running, true, "the other running child must stay tracked");
+
+	host.status("task-2", "completed");
+	host.scheduler.beat();
+	assert.equal(host.scheduler.running, false, "the last terminal child must end the cadence");
 });
 
 // --- 6. status vocabulary -------------------------------------------------
