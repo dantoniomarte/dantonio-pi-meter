@@ -65,12 +65,17 @@ const defaultTickScheduler: TickScheduler = {
 /**
  * Children restored from older snapshots may carry no decode timing; read it
  * from their session JSONL once at session start, never blocking the line.
+ * These tasks settled long ago, so the reads run in parallel and single-attempt:
+ * nothing is left to race, and retrying would only add latency to the paint.
  */
 async function backfillChildTiming(state: MeterState, agentHome: string): Promise<boolean> {
+	const results = await Promise.all(
+		[...state.children.keys()]
+			.filter((taskId) => !state.childrenTiming.has(taskId))
+			.map(async (taskId) => ({ taskId, timing: await readChildTimingRetried(agentHome, taskId, { retries: 1 }) })),
+	);
 	let changed = false;
-	for (const taskId of [...state.children.keys()]) {
-		if (state.childrenTiming.has(taskId)) continue;
-		const timing = await readChildTimingRetried(agentHome, taskId);
+	for (const { taskId, timing } of results) {
 		// The task can be revoked while we read; re-check before folding.
 		if (timing && setChildTiming(state, taskId, timing)) changed = true;
 	}
@@ -93,6 +98,8 @@ interface ChildMetricsEvent {
 }
 
 const CHILD_METRICS_EVENT = "gentle:runtime-metrics:child/v1";
+/** Settle-time retry budget: the task record lands a beat after the metrics event. */
+const TIMING_SETTLE_RETRIES = 10;
 const CHILD_METRICS_REVOKED = "gentle:runtime-metrics:revoked/v1";
 
 /** gentle-pi's task-status notification: the only launch/run signal on the bus. */
@@ -317,6 +324,13 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 
 	pi.events?.on?.(CHILD_METRICS_EVENT, async (value: unknown) => {
 		const event = value as ChildMetricsEvent | null;
+		// Validate before awaiting: an event with no usable task id cannot win a
+		// disk-join race, so it must paint immediately instead of sleeping out
+		// the settle retry budget.
+		const taskId =
+			event !== null && typeof event === "object" && typeof (event as ChildMetricsEvent).taskId === "string" && (event as ChildMetricsEvent).taskId.length > 0
+				? (event as ChildMetricsEvent).taskId
+				: undefined;
 		// gentle-pi emits launchedAt on its performance.now() monotonic clock
 		// (uptime ms, not epoch), so the settle edge must use the same clock;
 		// mixing in Date.now() once produced ~1.795e12 ms wall windows.
@@ -324,7 +338,7 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 		// Decode timing comes from the child's session JSONL on disk; the host
 		// writes the task record right after this event, so the join retries a
 		// bounded number of times before degrading to an untimed child.
-		const timing = event && agentHome !== undefined ? await readChildTimingRetried(agentHome, event.taskId) : undefined;
+		const timing = taskId !== undefined && agentHome !== undefined ? await readChildTimingRetried(agentHome, taskId, { retries: TIMING_SETTLE_RETRIES }) : undefined;
 		// The task settled: its live tail ends here even if the status
 		// notification raced ahead of or behind this event.
 		const wasLive = tails.untrack(event?.taskId ?? "");

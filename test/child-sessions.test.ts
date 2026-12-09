@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { parseTimedMessages, readChildTiming, resolveAgentHome, type ChildTiming } from "../extensions/child-sessions.ts";
+import { parseTimedMessages, readChildTiming, readChildTimingRetried, resolveAgentHome, type ChildTiming } from "../extensions/child-sessions.ts";
 import { applyChildSnapshot, createState, dropChild, endParentResponse, foldChildEntries, noteChild, noteDelta, rates, totals } from "../extensions/state.ts";
 
 const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -225,6 +225,94 @@ test("readChildTiming degrades honestly on missing record, session, or unsafe id
 		writeFileSync(join(agentHome, "gentle-agents", "tasks", "task-3.json"), JSON.stringify({ task: { id: "task-3" } }));
 		assert.equal(await readChildTiming(agentHome, "task-3"), undefined); // no sessionPath
 		assert.equal(await readChildTiming(agentHome, "../escape"), undefined); // unsafe id never touches disk
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// --- disk join: bounded retry (Gitea issue #6) -------------------------------
+
+/** Write a task record pointing at a session JSONL and return the JSONL path. */
+function writeTaskSession(agentHome: string, taskId: string, sessionText: string): string {
+	const sessions = join(agentHome, "gentle-agents", "sessions");
+	mkdirSync(sessions, { recursive: true });
+	const sessionFile = join(sessions, `${taskId}.jsonl`);
+	writeFileSync(sessionFile, sessionText);
+	const tasks = join(agentHome, "gentle-agents", "tasks");
+	mkdirSync(tasks, { recursive: true });
+	writeFileSync(join(tasks, `${taskId}.json`), JSON.stringify({ task: { id: taskId, sessionPath: sessionFile } }));
+	return sessionFile;
+}
+
+function countingSleep(): { sleep: (ms: number) => Promise<void>; calls: () => number } {
+	let calls = 0;
+	return {
+		sleep: async () => {
+			calls += 1;
+		},
+		calls: () => calls,
+	};
+}
+
+test("readChildTimingRetried never sleeps for an impossible task id", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	try {
+		const agentHome = join(dir, "agent");
+		const counter = countingSleep();
+		// SAFE_ID.test coerces undefined to "undefined", so only an explicit
+		// type gate can keep the retry off the clock for an impossible id.
+		assert.equal(await readChildTimingRetried(agentHome, undefined as unknown as string, { sleep: counter.sleep }), undefined);
+		assert.equal(counter.calls(), 0);
+		assert.equal(await readChildTimingRetried(agentHome, "../escape", { sleep: counter.sleep }), undefined);
+		assert.equal(counter.calls(), 0);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a settled, unchanged session file stops the retry early", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	try {
+		const agentHome = join(dir, "agent");
+		// A session file that will never grow timed messages: the stat gate must
+		// end the retry after the first unchanged observation.
+		writeTaskSession(agentHome, "task-1", JSON.stringify({ type: "message", message: { role: "user", content: "hi" } }));
+		const counter = countingSleep();
+		assert.equal(await readChildTimingRetried(agentHome, "task-1", { sleep: counter.sleep }), undefined);
+		assert.ok(counter.calls() <= 2, `expected at most 2 sleeps, got ${counter.calls()}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a growing session file keeps retrying until timing appears", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	try {
+		const agentHome = join(dir, "agent");
+		const sessionFile = writeTaskSession(agentHome, "task-1", "");
+		let sleeps = 0;
+		const timing = await readChildTimingRetried(agentHome, "task-1", {
+			sleep: async () => {
+				sleeps += 1;
+				// The child writes its first timed message between attempts.
+				writeFileSync(sessionFile, assistantLine(100, 2_000));
+			},
+		});
+		assert.deepEqual(timing, { generationMs: 2_000, timedOutput: 100 });
+		assert.equal(sleeps, 1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("retries: 1 never sleeps", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	try {
+		const agentHome = join(dir, "agent");
+		writeTaskSession(agentHome, "task-1", "");
+		const counter = countingSleep();
+		assert.equal(await readChildTimingRetried(agentHome, "task-1", { retries: 1, sleep: counter.sleep }), undefined);
+		assert.equal(counter.calls(), 0);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

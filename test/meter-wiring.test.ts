@@ -301,3 +301,19 @@ test("known terminal statuses stop the child tail", async () => {
 		assert.equal(host.lines.length, before + 1, `status ${status} must untrack the tail`);
 	}
 });
+
+// --- 7. settle path validates before awaiting (Gitea issue #6) --------------
+
+test("a child metrics event without a task id settles without a retry wait", { timeout: 1_000 }, async () => {
+	const host = createHost();
+	await host.sessionStart();
+	const listener = host.bus.get(METRICS_EVENT);
+	assert.ok(listener, "the child metrics topic must be subscribed");
+	assert.notEqual(host.lastLine(), "", "session_start must still paint the line");
+	const before = host.lines.length;
+	// The handler is async: awaiting it runs the real settle path. Before the
+	// validation gate it awaited readChildTimingRetried(undefined), which slept
+	// 9 x 150 ms on an impossible id, so the 1 s test timeout was the RED.
+	await (listener as unknown as (value: unknown) => Promise<void>)({ responses: [] });
+	assert.equal(host.lines.length, before, "a task-less event folds nothing and repaints nothing");
+});
