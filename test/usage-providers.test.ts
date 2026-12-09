@@ -335,6 +335,17 @@ test("customUsageProviders is https-only and rejects credentials in the URL", ()
 	assert.deepEqual(parsed.map((c) => c.provider), ["secure"]);
 });
 
+test("customUsageProviders rejects oversized and malformed URLs", () => {
+	const parsed = customUsageProviders({
+		usageProviders: [
+			{ provider: "too-long", url: `https://example.com/${"a".repeat(2100)}`, style: "openrouter" },
+			{ provider: "not-a-url", url: "not a url", style: "openrouter" },
+			{ provider: "at-cap", url: `https://example.com/${"a".repeat(2028)}`, style: "openrouter" },
+		],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["at-cap"]);
+});
+
 test("customUsageProviders keeps a plaintext row only when allowInsecure is exactly true", () => {
 	const parsed = customUsageProviders({
 		usageProviders: [
