@@ -84,3 +84,12 @@ L1: "Ok, trabaja todas las issues una a una con nuestro workflow y lueg me
 explicas de forma simple" + quoted evidence-limits list — this feature doc
 created; execution started on feat/audit-fixes; explanation deferred to T9
 close-out as the owner asked.
+
+L2: Slice boundary (2026-12-09): 6 commits / ~880 authored lines since
+origin/master (T1 6264ece, T2 f9a63d2, T3 625be78, T4 3f65743, test pin
+d00844c). T4 carried native review (approved, review-6e3deb6b4b1ba2d6) and
+independent verification (6/6). Advisory follow-ups recorded from the native
+review: legacy http rows now drop silently (consider a surfaced diagnostic),
+allowInsecure is not scoped to private hosts (document blast radius or scope
+it), safeLabel truncates at UTF-16 code units (surrogate pairs can split -
+consider code-point truncation).
