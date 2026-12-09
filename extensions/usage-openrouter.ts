@@ -17,6 +17,7 @@ import {
 	clampPercent,
 	finiteNumber,
 	isoToMs,
+	safeLabel,
 } from "./usage-common.ts";
 
 export const OPENROUTER_PROVIDER = "openrouter";
@@ -55,7 +56,7 @@ export function translateOpenrouterUsage(payload: unknown, now: number): Provide
 			const resetAt = isoToMs(budget.resets_at);
 			const windowSeconds = resetAt === null ? 0 : Math.max(0, Math.round((resetAt - now) / 1000));
 			limits.push({
-				name: typeof budget.scope === "string" && budget.scope.length > 0 ? budget.scope : "budget",
+				name: safeLabel(budget.scope) ?? "budget",
 				windows: [{ label: "spend", usedPercent, windowSeconds, resetAt }],
 				limitReached: usedPercent >= 100,
 			});

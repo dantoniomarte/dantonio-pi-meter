@@ -16,6 +16,7 @@ import {
 	type ProviderUsageLike,
 	bearerFetchSource,
 	finiteNumber,
+	safeLabel,
 } from "./usage-common.ts";
 
 export const TOROGOZ_PROVIDER = "torogoz";
@@ -56,9 +57,7 @@ export function translateTorogozUsage(payload: unknown, now: number): ProviderUs
 	const days = finiteNumber(raw.window_days) ? raw.window_days : USAGE_DAYS;
 	// Plan line carries the totals the panel cannot meter: a real plan name
 	// when the payload has one, else the account user, else the provider id.
-	const base = typeof raw.plan === "string" && raw.plan.length > 0 ? raw.plan
-		: typeof raw.user === "string" && raw.user.length > 0 ? raw.user
-		: TOROGOZ_PROVIDER;
+	const base = safeLabel(raw.plan) ?? safeLabel(raw.user) ?? TOROGOZ_PROVIDER;
 	const plan = `${base} · ${days}d ${compact(tokens)} tok · ${compact(requests)} req`;
 
 	const limits: UsageLimitLike[] = [];
@@ -66,10 +65,12 @@ export function translateTorogozUsage(payload: unknown, now: number): ProviderUs
 		for (const entry of raw.quotas) {
 			if (!entry || typeof entry !== "object") continue;
 			const row = entry as Record<string, unknown>;
-			if (row.allowance !== "limited" || typeof row.model !== "string" || row.model.length === 0) continue;
+			if (row.allowance !== "limited") continue;
+			const modelName = safeLabel(row.model);
+			if (modelName === undefined) continue;
 			const windows = quotaWindows(row, now);
 			if (windows.length === 0) continue;
-			limits.push({ name: row.model, windows, limitReached: windows.some((w) => w.usedPercent >= 100) });
+			limits.push({ name: modelName, windows, limitReached: windows.some((w) => w.usedPercent >= 100) });
 		}
 	}
 	return { provider: TOROGOZ_PROVIDER, plan, limits, fetchedAt: now };

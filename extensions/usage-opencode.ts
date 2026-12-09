@@ -17,6 +17,7 @@ import {
 	clampPercent,
 	finiteNumber,
 	isoToMs,
+	safeLabel,
 } from "./usage-common.ts";
 
 export const OPENCODE_PROVIDER = "opencode";
@@ -58,7 +59,7 @@ export function translateOpencodeUsage(payload: unknown, now: number): ProviderU
 		if (window) windows.push(window);
 	}
 	if (windows.length === 0) return undefined;
-	const name = typeof raw.label === "string" && raw.label.length > 0 ? raw.label : "OpenCode Go";
+	const name = safeLabel(raw.label) ?? "OpenCode Go";
 	const limit: UsageLimitLike = {
 		name,
 		windows,

@@ -3,6 +3,7 @@ import test from "node:test";
 import {
 	USAGE_SOURCE_EVENT,
 	USAGE_SOURCE_SCHEMA,
+	safeLabel,
 } from "../extensions/usage-common.ts";
 import {
 	OPENCODE_USAGE_URL,
@@ -28,6 +29,38 @@ import {
 
 const NOW = Date.parse("2026-10-27T12:00:00Z");
 const DAY = 86_400_000;
+
+// ---------------------------------------------------------------------------
+// safeLabel: provider-supplied labels are display text, never terminal input
+// ---------------------------------------------------------------------------
+
+test("safeLabel strips control characters and collapses whitespace", () => {
+	// Only C0/C1 controls are stripped, so a CSI body survives as inert literal
+	// text: the ESC introducer that turns it into an escape sequence is gone.
+	const ansi = safeLabel("\u001b[31mred");
+	assert.equal(ansi, "[31mred");
+	assert.ok(!/\p{Cc}/u.test(ansi!), "no control characters survive");
+	assert.ok(ansi!.includes("red"), "the readable text survives");
+	assert.equal(safeLabel("a\u0000b"), "a b");
+	assert.equal(safeLabel("  spaced \u0007\n out  "), "spaced out");
+});
+
+test("safeLabel bounds long labels with a single ellipsis", () => {
+	const long = safeLabel("x".repeat(500));
+	assert.ok(long);
+	assert.equal(long.length, 48);
+	assert.ok(long.endsWith("…"));
+	assert.equal(safeLabel("y".repeat(48)), "y".repeat(48));
+});
+
+test("safeLabel answers undefined instead of inventing display text", () => {
+	for (const value of [undefined, null, 42, {}, [], ["red"], true, Symbol("x")]) {
+		assert.equal(safeLabel(value), undefined);
+	}
+	assert.equal(safeLabel(""), undefined);
+	assert.equal(safeLabel("   \t\n "), undefined);
+	assert.equal(safeLabel("\u0000\u0007\u001b"), undefined);
+});
 
 // ---------------------------------------------------------------------------
 // torogoz (ported from the private usage-source tests)
@@ -87,6 +120,37 @@ test("torogoz: foreign or truncated payloads answer undefined, never throw", () 
 	assert.equal(translateTorogozUsage("junk", NOW), undefined);
 });
 
+test("torogoz: control characters in plan and model labels are stripped and bounded", () => {
+	const usage = translateTorogozUsage(summary([
+		{ model: "\u001b[31mgrok-4.7", allowance: "limited", limit_tokens: 1_000_000, used_tokens: 250_000, period_end: "2026-11-20" },
+	], `\u001b[2J${"A".repeat(500)}`), NOW);
+	assert.ok(usage);
+	assert.ok(!/\p{Cc}/u.test(usage.plan!), "plan carries no control characters");
+	assert.ok(usage.plan!.length < 120, "plan label stays bounded");
+	assert.match(usage.plan!, /· 7d /);
+	assert.equal(usage.limits.length, 1);
+	assert.ok(!/\p{Cc}/u.test(usage.limits[0].name), "model label carries no control characters");
+	assert.ok(usage.limits[0].name.endsWith("grok-4.7"));
+});
+
+test("torogoz: labels that clean to nothing never become display text", () => {
+	const usage = translateTorogozUsage(summary([
+		{ model: "\u001b\u0007", allowance: "limited", limit_tokens: 1_000_000, used_tokens: 250_000, period_end: "2026-11-20" },
+	]), NOW);
+	assert.ok(usage);
+	assert.equal(usage.limits.length, 0);
+	const blankAccount = translateTorogozUsage({
+		object: "usage_summary",
+		user: "\u001b\u0000",
+		window_days: 7,
+		totals: { requests: 0, prompt_tokens: 0, completion_tokens: 0 },
+		plan: null,
+		quotas: [],
+	}, NOW);
+	assert.ok(blankAccount);
+	assert.match(blankAccount.plan!, /^torogoz · /);
+});
+
 // ---------------------------------------------------------------------------
 // opencode (GET https://opencode.ai/zen/go/v1/usage)
 // ---------------------------------------------------------------------------
@@ -141,6 +205,27 @@ test("opencode: payloads without any usable window answer undefined", () => {
 	assert.equal(translateOpencodeUsage({ usage: { rolling: { status: "ok" } } }, NOW), undefined);
 });
 
+test("opencode: control characters in the label are stripped", () => {
+	const usage = translateOpencodeUsage({
+		label: "\u001b[2JGo Plan\u0007",
+		usage: { rolling: { percent: 40 } },
+	}, NOW);
+	assert.ok(usage);
+	assert.ok(!/\p{Cc}/u.test(usage.plan!), "plan carries no control characters");
+	assert.ok(usage.plan!.includes("Go Plan"));
+	assert.equal(usage.limits[0].name, usage.plan);
+});
+
+test("opencode: a label that cleans to nothing falls back to the provider name", () => {
+	const usage = translateOpencodeUsage({
+		label: "\u001b\u0000",
+		usage: { rolling: { percent: 40 } },
+	}, NOW);
+	assert.ok(usage);
+	assert.equal(usage.plan, "OpenCode Go");
+	assert.equal(usage.limits[0].name, "OpenCode Go");
+});
+
 // ---------------------------------------------------------------------------
 // openrouter (GET https://openrouter.ai/api/v1/key)
 // ---------------------------------------------------------------------------
@@ -192,6 +277,25 @@ test("openrouter: payloads without any data answer undefined, never throw", () =
 	assert.equal(translateOpenrouterUsage({ data: "junk" }, NOW), undefined);
 });
 
+test("openrouter: control characters in a budget scope are stripped", () => {
+	const usage = translateOpenrouterUsage({
+		data: { limit: null, usage: 40, budgets: [{ scope: "\u001b[2Jmember\u0007", limit_usd: 50, spend_usd: 40 }] },
+	}, NOW);
+	assert.ok(usage);
+	assert.equal(usage.limits.length, 1);
+	assert.ok(!/\p{Cc}/u.test(usage.limits[0].name), "budget label carries no control characters");
+	assert.ok(usage.limits[0].name.includes("member"));
+});
+
+test("openrouter: a scope that cleans to nothing falls back to the budget label", () => {
+	const usage = translateOpenrouterUsage({
+		data: { limit: null, usage: 40, budgets: [{ scope: "\u0000\u001b", limit_usd: 50, spend_usd: 40 }] },
+	}, NOW);
+	assert.ok(usage);
+	assert.equal(usage.limits.length, 1);
+	assert.equal(usage.limits[0].name, "budget");
+});
+
 // ---------------------------------------------------------------------------
 // custom providers (settings: dantonio-pi-meter.usageProviders)
 // ---------------------------------------------------------------------------
@@ -217,6 +321,44 @@ test("customUsageProviders tolerates absent or foreign settings", () => {
 	assert.deepEqual(customUsageProviders(undefined), []);
 	assert.deepEqual(customUsageProviders({}), []);
 	assert.deepEqual(customUsageProviders({ usageProviders: "junk" }), []);
+});
+
+test("customUsageProviders is https-only and rejects credentials in the URL", () => {
+	const parsed = customUsageProviders({
+		usageProviders: [
+			{ provider: "plaintext", url: "http://example.com/x", style: "openrouter" },
+			{ provider: "userinfo", url: "https://user:pass@example.com/x", style: "openrouter" },
+			{ provider: "plaintext-userinfo", url: "http://user:pass@example.com/x", style: "openrouter" },
+			{ provider: "secure", url: "https://example.com/x", style: "openrouter" },
+		],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["secure"]);
+});
+
+test("customUsageProviders keeps a plaintext row only when allowInsecure is exactly true", () => {
+	const parsed = customUsageProviders({
+		usageProviders: [
+			{ provider: "lan", url: "http://192.168.1.9:8080/v1/usage", style: "usage_summary", allowInsecure: true },
+			{ provider: "sneaky", url: "https://user:pass@example.com/x", style: "openrouter", allowInsecure: true },
+			{ provider: "truthy-flag", url: "http://example.com/x", style: "openrouter", allowInsecure: "yes" },
+		],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["lan"]);
+	assert.equal(parsed[0].allowInsecure, true);
+});
+
+test("customUsageProviders rejects prototype styles so only shipped mappers run", () => {
+	for (const style of ["toString", "constructor", "__proto__", "valueOf"]) {
+		const parsed = customUsageProviders({
+			usageProviders: [{ provider: "p", url: "https://example.com/x", style }],
+		});
+		assert.deepEqual(parsed, [], style);
+	}
+	const shipped = customUsageProviders({
+		usageProviders: [{ provider: "p", url: "https://example.com/x", style: "opencode-go" }],
+	});
+	assert.equal(shipped.length, 1);
+	assert.equal(shipped[0].style, "opencode-go");
 });
 
 test("registerCustomUsageSources emits one bearer source per valid entry", () => {
