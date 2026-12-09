@@ -1,6 +1,6 @@
 # dantonio-pi-meter
 
-One subtle line above the Pi editor.
+One subtle line above the Pi editor. Version history and per-version behavior changes: [CHANGELOG.md](CHANGELOG.md).
 
 ```text
 in 93.6k · out 3.1k · cacheR 80k · cacheW 1.2k · 42 tok/s · avg 31 · +2 sa · sa 51 tok/s
@@ -33,7 +33,7 @@ in 93.6k · out 3.1k · cacheR 80k · cacheW 1.2k · 42 tok/s · avg 31 · +2 sa
 
 ## What the meter does not count
 
-Known blind spots, measured against subagent ground truth on 2026-11-22 (details in the session audit): a child's compaction and branch summaries (never emitted as assistant responses), turns beyond the relay's 128-response buffer, children killed by a session shutdown or settling while another session is active, and telemetry-env vetoes (`DO_NOT_TRACK`, `CI`, `GENTLE_AI_TELEMETRY=0`). What is persisted is exactly what the relay reported at settle time.
+Known blind spots, measured against subagent ground truth on 2026-11-22 (details in the session audit): a child's compaction and branch summaries (never emitted as assistant responses), turns beyond the relay's 128-response buffer, children killed by a session shutdown or settling while another session is active, and telemetry-env vetoes (`DO_NOT_TRACK`, `CI`, `GENTLE_AI_TELEMETRY=0` — these are enforced upstream by the gentle-pi relay, not by this package, whose only env reads are `GENTLE_PI_AGENT_HOME` and `PI_CODING_AGENT_DIR`). What is persisted is exactly what the relay reported at settle time.
 
 ## Render cost
 

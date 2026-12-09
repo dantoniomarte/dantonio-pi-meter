@@ -1,0 +1,71 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.6.0] - 2026-12-09
+
+Audit remediation (Gitea issues #3-#10): every finding of the 2026-12-09 audit, verified with RED-first tests.
+
+### Fixed
+- `message_end` no longer stops the shared 250 ms tick, so the live `sa X tok/s` segment keeps updating while subagents run after the parent's turn ends (#3).
+- Meter state resets on every `session_start`: re-fired starts no longer double-count parent tokens or leak `avg` across sessions, and a `/new` session starts from zero (#3).
+- Short `FileHandle.read` results no longer corrupt the tail offset; the tail holds undecoded bytes until the line is complete (#4).
+- Cumulative child decode timing uses its own 365-day plausibility bound instead of the one-day wall-time cap, so long-lived children keep their timing (#4).
+- The settle handler validates the task id before any disk join: impossible ids return immediately instead of sleeping 10 × 150 ms on a file that can never exist (#6).
+- Disk-join retries are stat-gated (size + mtime): an unchanged, timing-less session file stops the retry immediately (#6).
+- `formatRate` renders the dash instead of a fake `0 tok/s`, and `compact` floors below the 1k boundary (999.6 stays "999") (#4).
+- `totals()` returns a fresh object on every path (#4).
+
+### Changed
+- The `@R` subagent task-throughput marker is removed from the status line; the count marker stays as `+N sa` and the live `sa X tok/s` segment covers throughput (#10, owner decision).
+- Timing persistence rides a 10-response cadence with an unconditional flush on `session_shutdown`; sessions stop growing one `avg-timing/v1` entry per response (#7).
+- The widget is registered once per session; paint mutates the line and requests a render instead of re-registering ~4×/s (#7).
+- Usage-provider URLs are https-only by default: plaintext `http://` rows and URLs with embedded credentials are rejected, with an explicit per-entry `allowInsecure` opt-in for LAN gateways (#5).
+- The style whitelist uses `Object.hasOwn`, so prototype keys (`toString`, `constructor`, `__proto__`) are dropped (#5).
+- Provider-controlled strings (`plan`, `user`, `model`, `label`, `scope`) are bounded and control-character-stripped via `safeLabel` before reaching the panel (#5).
+- Peer dependencies pinned to the tested host range `^1.8.0`; `engines.node` raised to `>=22.13` (#8).
+
+### Added
+- Strict `tsc --noEmit` typecheck gate wired into `npm test` (#8).
+- `test/meter-wiring.test.ts`: 9 wiring tests covering handler registration, the `message_end` tick lifecycle, per-fold failure independence, and session-state reset (#3, #8).
+
+## [0.5.1] - 2026-11-24
+
+### Fixed
+- Removed a stray brace that closed `meterExtension` early (Gitea issue #2): the entry file failed to parse and every Pi process in the agent home exited 1 at startup. A syntax gate over all extension files now guards this class of defect.
+
+## [0.5.0] - 2026-11-20
+
+### Added
+- Child decode metrics: per-message `durationMs`/`output` folded into the session average, and a live tokens/second segment for running subagents.
+- Combined `avg` documentation: the session average covers the orchestrator plus every settled subagent.
+
+## [0.4.2] - 2026-11-20
+
+### Fixed
+- `avg` survives resume; subagent task-throughput clock repaired (performance.now() origin).
+
+## [0.4.1] - 2026-11-20
+
+### Added
+- Subagent snapshots persist across resume: settled child totals survive reload.
+
+## [0.4.0] - 2026-11-05
+
+### Added
+- User-defined custom usage providers via settings (`usageProviders`), reusing the shipped mappers.
+
+## [0.3.0] - 2026-11-05
+
+### Added
+- TorogozRouter, OpenCode Go and OpenRouter subscription usage sources.
+
+## [0.2.0] - 2026-11-05
+
+### Added
+- Settled-subagent task throughput marker `+N sa @R` (removed in 0.6.0).
+
+## [0.1.0] - 2026-11-05
+
+### Added
+- One subtle line above the editor: session token totals, live rate, session average.

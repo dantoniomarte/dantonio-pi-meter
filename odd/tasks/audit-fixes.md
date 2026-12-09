@@ -35,48 +35,48 @@ changes the README examples in the same change.
 T1 (S2/#8-R1): typecheck gate — devDependencies (typescript ^5, @types/node ^22,
 peers pinned @1.8.0), strict tsconfig.json (noEmit, nodenext,
 allowImportingTsExtensions), "typecheck" script wired into "test"; fix surfaced
-type errors. Commit: (pending)
+type errors. Commit: 6264ece
 
 T2 (S2/#3): lifecycle fixes RED-first — deps-injected tick scheduler +
 test/meter-wiring.test.ts (registrations, message_end keeps child tick alive,
 per-fold restore, session_start reset, untrack-above-guard, non-running status
 set); then R1 delete stopTick in message_end, R2 resetState() in state.ts called
 at session_start top, R3 per-fold try/catch, R4 untrack above agentHome guard.
-Commit: (pending)
+Commit: f9a63d2
 
 T3 (S2/#4): silent-corruption fixes — bytesRead-correct tail read (contract fix;
 real-FS multi-byte split test), parseTimedLine exported from child-live and
 reused by child-sessions, sanitizeTiming separate bound for cumulative decode,
 formatRate fake-zero guard + compact floor, totals() copies parent. RED where
-observable, contract-fix rationale where not. Commit: (pending)
+observable, contract-fix rationale where not. Commit: 625be78
 
 T4 (S2/#5): usage hardening — https-only isHttpUrl with userinfo rejection and
 optional per-entry allowInsecure, Object.hasOwn style whitelist, safeLabel()
 applied to plan/user/model/label/scope; negative tests. Security: native review
-due on this commit. Commit: (pending)
+due on this commit. Commit: 3f65743
 
 T5 (S2/#6): retry latency — validate taskId before awaiting, retries param
 (backfill passes 1), Promise.all backfill, stat-gated re-read so retries stop
-re-reading unchanged files. Commit: (pending)
+re-reading unchanged files. Commit: eb8e064
 
 T6 (S2/#7): growth/perf — persistTiming cadence (every 10 timed responses +
 always on session_shutdown), delete persistedTiming/GenerationTiming, widget
 registered once per session with mutable current line (host setWidget semantics
-verified against installed pi-tui before this change). Commit: (pending)
+verified against installed pi-tui before this change). Commit: 4d89f64
 
 T7 (S2/#10): drop @R from +N sa — renderLine stops appending @R, MeterView
 loses subagentRate, README @R sections removed/rewritten, tests updated.
-Commit: (pending)
+Commit: c9eb8d2
 
 T8 (S2/#9 + #8-R3/R4): docs & packaging — engines >=22.13, peerDeps ^1.8.0 with
 README tested-combination note, CHANGELOG.md (reconstructed from git log) +
 files + README link, env-veto paragraph marked host-side, version anchors,
-version bump 0.5.1 -> 0.6.0 (behavior change: @R removed). Commit: (pending)
+version bump 0.5.1 -> 0.6.0 (behavior change: @R removed). Commit: (this slice)
 
 T9 (S1, S4): final verification — full suite + typecheck + syntax gate green;
 each issue's acceptance criteria re-graded; plain-language answers for the four
 evidence-limit points (host source consulted where readable); report to owner.
-Commit: (pending, if any fix-ups)
+Commit: (this slice)
 
 ## Log
 
