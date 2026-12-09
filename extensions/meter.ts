@@ -5,9 +5,11 @@
  * cache read and cache write, plus a live tokens/second, a session average,
  * and the settled-subagent task throughput beside the count marker.
  *
- * Render cost: the line is a cached string. It is rebuilt at most 4 times per
- * second while the parent streams, once when a response or subagent settles,
- * and never on a clock. The TUI diffs by line, so an unchanged string writes
+ * Render cost: the widget is registered once per session, and its component
+ * reads a mutable line, so a paint never re-registers it. The line is rebuilt
+ * at most 4 times per second while the parent streams, once when a response or
+ * subagent settles, and never on a clock; a rebuild only mutates the line and
+ * requests a render, and the TUI diffs by line, so an unchanged string writes
  * nothing to the terminal.
  *
  * Subagent tokens are persisted as custom session entries at settle time and
@@ -36,13 +38,14 @@ import {
 	resetState,
 	totals,
 	type ChildSnapshotData,
-	type GenerationTiming,
 	type MeterState,
 	setChildTiming,
 } from "./state.ts";
 
 const WIDGET_KEY = "dantonio-pi-meter";
 const TICK_MS = 250;
+/** Timing entries ride a cadence: one per TIMING_PERSIST_CADENCE timed responses, always flushed on shutdown. */
+const TIMING_PERSIST_CADENCE = 10;
 
 /**
  * Tick source for the live line. Injectable so wiring tests can drive the
@@ -139,10 +142,16 @@ function persistChild(state: MeterState, taskId: string, appendEntry: (customTyp
 export default function meterExtension(pi: ExtensionAPI, scheduler: TickScheduler = defaultTickScheduler): void {
 	const state = createState();
 	let ctx: ExtensionContext | undefined;
-	let cached = "";
+	/** The line the installed widget renders; paint mutates it in place. */
+	let currentLine = "";
+	/** Render request of the installed widget, or undefined until it is installed. */
+	let requestRender: (() => void) | undefined;
+	/** The context the widget is currently installed on. */
+	let widgetCtx: ExtensionContext | undefined;
+	let widgetInstalled = false;
 	let timer: unknown;
-	/** Last cumulative timing appended to the session, to skip no-op entries. */
-	let persistedTiming: GenerationTiming = { generationMs: 0, timedOutput: 0 };
+	/** Timed responses since the last appended timing entry. */
+	let responsesSinceTimingPersist = 0;
 	/** Child session home, resolved once per session (mirrors gentle-pi). */
 	let agentHome: string | undefined;
 	/** Live decode tails for running children; driven by the render cadence. */
@@ -150,23 +159,40 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 
 	const appendEntry = typeof pi.appendEntry === "function" ? pi.appendEntry.bind(pi) : undefined;
 
+	/**
+	 * The host disposes and replaces the stored component on every setWidget
+	 * call, and then calls that one component's render() on every render pass.
+	 * Installing once with a component that reads currentLine is therefore
+	 * enough: a repaint only needs a render request, never a re-registration.
+	 */
+	function installWidget(): void {
+		if (!ctx?.hasUI) return;
+		if (widgetInstalled && widgetCtx === ctx) return;
+		try {
+			ctx.ui.setWidget(WIDGET_KEY, (tui, theme) => {
+				requestRender = () => tui.requestRender?.();
+				return {
+					render(width: number): string[] {
+						return [truncateToWidth(theme.fg("muted", currentLine), width)];
+					},
+					invalidate(): void {},
+				};
+			}, { placement: "aboveEditor" });
+			widgetInstalled = true;
+			widgetCtx = ctx;
+		} catch {
+			// A meter must never take the session down.
+		}
+	}
+
 	function paint(force = false): void {
 		if (!ctx?.hasUI) return;
 		const now = Date.now();
 		const speed = rates(state, now);
 		const line = renderLine({ totals: totals(state), subagents: state.subagents, live: speed.live, average: speed.average, subagentRate: speed.subagent, childLive: tails.rate() });
-		if (!force && line === cached) return;
-		cached = line;
-		try {
-			ctx.ui.setWidget(WIDGET_KEY, (_tui, theme) => ({
-				render(width: number): string[] {
-					return [truncateToWidth(theme.fg("muted", line), width)];
-				},
-				invalidate(): void {},
-			}), { placement: "aboveEditor" });
-		} catch {
-			// A meter must never take the session down.
-		}
+		if (!force && line === currentLine) return;
+		currentLine = line;
+		requestRender?.();
 	}
 
 	function ensureTick(): void {
@@ -201,9 +227,13 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 
 	pi.on("session_start", async (_event, next) => {
 		ctx = next;
+		// Install before the first paint: the widget renders currentLine, and a
+		// new session arrives with a new context that needs its own install.
+		installWidget();
 		// A re-fired session_start (reload, resume in place) rebuilds the
 		// totals from the entries instead of stacking them onto the old fold.
 		resetState(state);
+		responsesSinceTimingPersist = 0;
 		// A resumed or reloaded session must start from its full history, not
 		// from the moment this process came up.
 		let entries: readonly unknown[] | undefined;
@@ -234,7 +264,6 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 				// Timing stays live-only.
 			}
 		}
-		persistedTiming = { generationMs: state.generationMs, timedOutput: state.timedOutput };
 		agentHome = resolveAgentHome();
 		// Snapshots restored from older sessions (or persisted untimed) get their
 		// decode timing from disk, fire-and-forget: the line paints when it lands.
@@ -275,9 +304,12 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 		const update = event as AssistantEvent;
 		if (update.message?.role === "assistant") {
 			endParentResponse(state, update.message.usage, Date.now());
-			// Cumulative snapshot per timed response: the last entry wins on fold.
-			if (appendEntry && persistTiming(state, appendEntry)) {
-				persistedTiming = { generationMs: state.generationMs, timedOutput: state.timedOutput };
+			// Timing entries are cumulative and last-wins on fold, so one entry per
+			// cadence (plus the shutdown flush) restores the average without
+			// growing the session file by a block per response.
+			responsesSinceTimingPersist += 1;
+			if (appendEntry && responsesSinceTimingPersist >= TIMING_PERSIST_CADENCE && persistTiming(state, appendEntry)) {
+				responsesSinceTimingPersist = 0;
 			}
 			paint(true);
 			return;
@@ -364,6 +396,19 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 	pi.on("session_shutdown", async () => {
 		stopTick();
 		tails.clear();
+		// Flush the cumulative timing: the cadence may not have reached its
+		// next persist, and folding is last-wins so one entry suffices.
+		if (appendEntry) persistTiming(state, appendEntry);
+		// The installed component outlives this instance otherwise: drop it so a
+		// reload never leaves a frozen line above the editor.
+		try {
+			ctx?.ui.setWidget(WIDGET_KEY, undefined);
+		} catch {
+			// Shutdown cleanup is best-effort.
+		}
+		widgetInstalled = false;
+		widgetCtx = undefined;
+		requestRender = undefined;
 		ctx = undefined;
 	});
 }

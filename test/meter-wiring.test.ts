@@ -62,37 +62,81 @@ interface Host {
 	bus: Map<string, (value: unknown) => void>;
 	lines: string[];
 	appended: Array<{ customType: string; data: unknown }>;
+	/** setWidget calls that installed content (a removal passes undefined). */
+	setWidgetCalls(): number;
+	/** setWidget(WIDGET_KEY, undefined) removals. */
+	widgetRemovals(): number;
+	/** tui.requestRender() calls seen by the installed widget. */
+	renders(): number;
+	/** Render the stored component now, as the TUI render loop would. */
+	widgetLine(width?: number): string;
 	sessionStart(entries?: unknown[]): Promise<void>;
+	messageUpdate(delta?: string): Promise<void>;
 	messageEnd(event: unknown): Promise<void>;
+	shutdown(): Promise<void>;
 	status(taskId: string, status?: string): void;
 	lastLine(): string;
 }
 
+// The host stores ONE component per widget key, invokes the factory once per
+// setWidget call, and then calls the stored component's render() on every
+// render pass (verified against pi-coding-agent 1.8.0 interactive-mode). This
+// fake mirrors that: the factory runs at registration, and a render request
+// snapshots the stored component, so `lines` records exactly what the terminal
+// would have painted — and a re-registration, not a paint, grows the count.
 function createHost(): Host {
 	let entries: unknown[] = [];
 	const lines: string[] = [];
 	const handlers = new Map<string, Handler>();
 	const bus = new Map<string, (value: unknown) => void>();
 	const appended: Array<{ customType: string; data: unknown }> = [];
+	const widgets = new Map<string, { render(width: number): string[] }>();
+	const calls = { setWidget: 0, removals: 0, renders: 0 };
+	const theme = { fg: (_color: string, text: string): string => text };
 
-	const ctx = {
-		hasUI: true,
-		ui: {
-			setWidget(_key: string, content: unknown): void {
-				if (typeof content === "string") {
-					lines.push(content);
-					return;
-				}
-				const factory = content as (
-					tui: unknown,
-					theme: { fg(color: string, text: string): string },
-				) => { render(width: number): string[] };
-				const component = factory({}, { fg: (_color: string, text: string) => text });
-				lines.push(component.render(1000).join("\n"));
-			},
+	function snapshot(): void {
+		for (const component of widgets.values()) lines.push(component.render(1000).join("\n"));
+	}
+
+	const tui = {
+		requestRender(): void {
+			calls.renders += 1;
+			snapshot();
 		},
-		sessionManager: { getEntries: () => entries },
-	} as unknown as ExtensionContext;
+	};
+
+	function makeCtx(): ExtensionContext {
+		return {
+			hasUI: true,
+			ui: {
+				setWidget(key: string, content: unknown): void {
+					if (content === undefined) {
+						calls.removals += 1;
+						widgets.delete(key);
+						return;
+					}
+					calls.setWidget += 1;
+					if (typeof content === "string") {
+						widgets.set(key, { render: () => [content] });
+						return;
+					}
+					if (Array.isArray(content)) {
+						const rows = content as string[];
+						widgets.set(key, { render: () => rows });
+						return;
+					}
+					const factory = content as (
+						host: unknown,
+						colors: { fg(color: string, text: string): string },
+					) => { render(width: number): string[] };
+					widgets.set(key, factory(tui, theme));
+				},
+			},
+			sessionManager: { getEntries: () => entries },
+		} as unknown as ExtensionContext;
+	}
+
+	let ctx = makeCtx();
 
 	const pi = {
 		on(event: string, handler: Handler): void {
@@ -117,15 +161,39 @@ function createHost(): Host {
 
 	async function sessionStart(nextEntries: unknown[] = []): Promise<void> {
 		entries = nextEntries;
+		// Every session_start carries its own context: the widget is per-session
+		// UI state, so a fresh ctx is what a re-fired session_start really gets.
+		ctx = makeCtx();
 		const handler = handlers.get("session_start");
 		assert.ok(handler, "session_start handler must be registered");
 		await handler({ type: "session_start", reason: "startup" }, ctx);
+	}
+
+	async function messageUpdate(delta = "x"): Promise<void> {
+		const handler = handlers.get("message_update");
+		assert.ok(handler, "message_update handler must be registered");
+		await handler(
+			{ type: "message_update", message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta } },
+			ctx,
+		);
 	}
 
 	async function messageEnd(event: unknown): Promise<void> {
 		const handler = handlers.get("message_end");
 		assert.ok(handler, "message_end handler must be registered");
 		await handler(event, ctx);
+	}
+
+	async function shutdown(): Promise<void> {
+		const handler = handlers.get("session_shutdown");
+		assert.ok(handler, "session_shutdown handler must be registered");
+		await handler({ type: "session_shutdown" }, ctx);
+	}
+
+	function widgetLine(width = 1000): string {
+		assert.equal(widgets.size, 1, "the meter must keep exactly one widget installed");
+		const [component] = widgets.values();
+		return component.render(width).join("\n");
 	}
 
 	function status(taskId: string, statusValue?: string): void {
@@ -135,14 +203,22 @@ function createHost(): Host {
 	}
 
 	return {
-		ctx,
+		get ctx() {
+			return ctx;
+		},
 		scheduler,
 		handlers,
 		bus,
 		lines,
 		appended,
+		setWidgetCalls: () => calls.setWidget,
+		widgetRemovals: () => calls.removals,
+		renders: () => calls.renders,
+		widgetLine,
 		sessionStart,
+		messageUpdate,
 		messageEnd,
+		shutdown,
 		status,
 		lastLine: () => lines.at(-1) ?? "",
 	};
@@ -302,7 +378,70 @@ test("known terminal statuses stop the child tail", async () => {
 	}
 });
 
-// --- 7. settle path validates before awaiting (Gitea issue #6) --------------
+// --- 7. growth: timing cadence and one widget per session (Gitea #7) -------
+
+test("timing persists on a cadence instead of once per response", async (t) => {
+	// A deterministic clock: every timed response spans exactly one tick, so the
+	// cumulative timing is always persistable and the cadence count is the only
+	// variable under test.
+	t.mock.timers.enable({ apis: ["Date"] });
+	const host = createHost();
+	await host.sessionStart();
+	const timingEntries = (): number => host.appended.filter((entry) => entry.customType === AVG_TIMING_TYPE).length;
+
+	async function timedResponse(): Promise<void> {
+		await host.messageUpdate("streaming tokens ");
+		t.mock.timers.tick(250);
+		await host.messageEnd({ type: "message_end", message: { role: "assistant", usage: { output: 10 } } });
+	}
+
+	for (let response = 0; response < 10; response += 1) await timedResponse();
+	assert.equal(timingEntries(), 1, "ten timed responses must ride one cadence entry, not ten");
+
+	for (let response = 0; response < 5; response += 1) await timedResponse();
+	assert.equal(timingEntries(), 1, "the cadence only persists on its next multiple of ten");
+
+	await host.shutdown();
+	assert.equal(timingEntries(), 2, "session_shutdown flushes the cumulative timing");
+});
+
+test("the widget is registered once per session, not per paint", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"] });
+	const host = createHost();
+	await host.sessionStart();
+	assert.equal(host.setWidgetCalls(), 1, "session_start installs the widget exactly once");
+	const settled = host.widgetLine();
+
+	// The parent streams: every cadence beat repaints a different live rate.
+	await host.messageUpdate("x".repeat(400));
+	t.mock.timers.tick(250);
+	host.scheduler.beat();
+	assert.equal(host.setWidgetCalls(), 1, "a paint must request a render, never re-register the widget");
+	const first = host.widgetLine();
+	assert.notEqual(first, settled, "the live line must repaint while the parent streams");
+
+	for (let beat = 0; beat < 3; beat += 1) {
+		await host.messageUpdate("xxxx");
+		t.mock.timers.tick(250);
+		host.scheduler.beat();
+	}
+	assert.equal(host.setWidgetCalls(), 1, "the registration count must not grow with the paint count");
+	// One component instance, rendered before and after the line moved: if the
+	// factory had captured the line, both renders would show the same text.
+	const late = host.widgetLine();
+	assert.notEqual(late, first, "the installed component renders the mutable line, not its captured copy");
+	assert.equal(late, host.lastLine(), "the last render pass painted the current line");
+	assert.ok(host.renders() > 3, "every changing paint must request a render");
+
+	// A new session arrives with a new context: it needs its own registration.
+	await host.sessionStart();
+	assert.equal(host.setWidgetCalls(), 2, "a new session context gets its own registration");
+
+	await host.shutdown();
+	assert.equal(host.widgetRemovals(), 1, "session_shutdown must remove the widget it installed");
+});
+
+// --- 8. settle path validates before awaiting (Gitea issue #6) --------------
 
 test("a child metrics event without a task id settles without a retry wait", { timeout: 1_000 }, async () => {
 	const host = createHost();
