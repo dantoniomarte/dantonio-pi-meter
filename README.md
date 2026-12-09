@@ -1,9 +1,9 @@
 # dantonio-pi-meter
 
-One subtle line above the Pi editor.
+One subtle line above the Pi editor. Version history and per-version behavior changes: [CHANGELOG.md](CHANGELOG.md).
 
 ```text
-in 93.6k · out 3.1k · cacheR 80k · cacheW 1.2k · 42 tok/s · avg 31 · +2 sa @14 · sa 51 tok/s
+in 93.6k · out 3.1k · cacheR 80k · cacheW 1.2k · 42 tok/s · avg 31 · +2 sa · sa 51 tok/s
 ```
 
 - `in` is the full prompt volume: uncached input plus `cacheR` plus `cacheW`. This is the same number `/session-info` prints as **Input** for the orchestrator session file, so the line reconciles with that panel by construction.
@@ -12,8 +12,7 @@ in 93.6k · out 3.1k · cacheR 80k · cacheW 1.2k · 42 tok/s · avg 31 · +2 sa
 - `tok/s` is the live decode rate of the current orchestrator response. It is a character-stream estimate (about 4 characters per token), shown only while text is arriving.
 - `avg` is the session average over every timed agent: the orchestrator plus each settled subagent, as total timed output tokens divided by total measured generation time. The orchestrator's timing is appended to the session file after every timed response; each subagent's decode timing is read from its own session file on disk (per-message `durationMs`, joined through the gentle-agents task record's `sessionPath`) and rides the same persisted child snapshot, so the average also survives resume and reload. A subagent whose timing cannot be read contributes tokens but not time — the average stays over the timed subset and never guesses.
 - `sa <rate> tok/s` is the live decode rate of the subagents running right now, tailing their session files incrementally. It updates at message-completion cadence (when a child finishes a response, not per character) and aggregates several running children as total windowed output over total windowed duration. It disappears when no child is measurable — never a placeholder.
-- `+N sa` counts settled subagents folded into the totals. When subagent task
-  throughput is measurable it rides the marker as `+N sa @R`.
+- `+N sa` counts settled subagents folded into the totals. It is a count only; the live `sa <rate> tok/s` segment covers subagent throughput.
 
 ## Reconciling with `/session-info`
 
@@ -30,11 +29,11 @@ in 93.6k · out 3.1k · cacheR 80k · cacheW 1.2k · 42 tok/s · avg 31 · +2 sa
 - Subagent snapshots are keyed by task id: a re-delivered snapshot replaces the stored one, and a revoked task's tokens are dropped.
 - Every settled subagent is also appended to the orchestrator session file as a custom entry (`dantonio-pi-meter:child-usage/v1`: task id, tokens, wall time, and the subagent's decode timing when readable). On resume or reload the meter restores those snapshots, so `out`, `in` and the `+N sa` marker keep counting subagents across sessions instead of dropping back to orchestrator-only numbers. A revoked task persists a tombstone that drops it on restore too.
 - The cumulative `avg` timing rides the same mechanism as custom entries (`dantonio-pi-meter:avg-timing/v1` for the orchestrator, `timingMs`/`timedOutput` fields inside each `dantonio-pi-meter:child-usage/v1` snapshot for subagents); the last entry wins on fold, and snapshots without timing get a one-shot disk backfill on session start.
-- Wall-time windows are kept only when plausible (finite, positive, at most one day). Snapshots persisted by versions that mixed `Date.now()` with the relay's `performance.now()` launch time stored windows of ~1.8e12 ms; those windows are dropped on restore while their tokens still count, so `@R` simply stays hidden instead of showing an absurd rate.
+- Wall-time windows are kept only when plausible (finite, positive, at most one day). Snapshots persisted by versions that mixed `Date.now()` with the relay's `performance.now()` launch time stored windows of ~1.8e12 ms; those windows are dropped on restore while their tokens still count.
 
 ## What the meter does not count
 
-Known blind spots, measured against subagent ground truth on 2026-11-22 (details in the session audit): a child's compaction and branch summaries (never emitted as assistant responses), turns beyond the relay's 128-response buffer, children killed by a session shutdown or settling while another session is active, and telemetry-env vetoes (`DO_NOT_TRACK`, `CI`, `GENTLE_AI_TELEMETRY=0`). What is persisted is exactly what the relay reported at settle time.
+Known blind spots, measured against subagent ground truth on 2026-11-22 (details in the session audit): a child's compaction and branch summaries (never emitted as assistant responses), turns beyond the relay's 128-response buffer, children killed by a session shutdown or settling while another session is active, and telemetry-env vetoes (`DO_NOT_TRACK`, `CI`, `GENTLE_AI_TELEMETRY=0` — these are enforced upstream by the gentle-pi relay, not by this package, whose only env reads are `GENTLE_PI_AGENT_HOME` and `PI_CODING_AGENT_DIR`). What is persisted is exactly what the relay reported at settle time.
 
 ## Render cost
 
@@ -53,15 +52,13 @@ average slightly conservatively. Two blind spots remain by source: subagent
 token totals come from the relay's final-assistant snapshot, while the avg
 timing comes from the child's session file, and legacy child messages without
 `durationMs` stay untimed (tokens count, time does not). Subagent events also
-carry task wall time (`launchedAt` to settle), feeding the `@R` beside the
-count marker — still **task throughput**, a different unit: total subagent
-output tokens divided by total settled task wall time. Task time includes
-queueing, thinking and tool execution, so `@R` reads lower than a decode rate
-and belongs to no model — it answers "how fast do my subagents finish work",
-not "how fast does the model decode". The relay may omit `cacheWrite`; an
-absent field renders as 0, never as a guess. All disk reads behind these
-metrics are best-effort reads of files Pi writes anyway; a missing or
-malformed file degrades that metric to hidden, never to a wrong number.
+carry task wall time (`launchedAt` to settle), kept as a persisted aggregate
+for bookkeeping but never rendered as a rate: task time includes queueing,
+thinking and tool execution, so it is not a decode rate. The relay may omit
+`cacheWrite`; an absent field renders as 0, never as a guess. All disk reads
+behind these metrics are best-effort reads of files Pi writes anyway; a
+missing or malformed file degrades that metric to hidden, never to a wrong
+number.
 
 ## Subscription usage panel (alt+u)
 

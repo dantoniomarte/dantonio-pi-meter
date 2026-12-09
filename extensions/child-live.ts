@@ -42,7 +42,7 @@ export function parseTimedLine(line: string): TimedMessage | undefined {
 
 /** Rolling window size per child: fresh enough, stable enough. */
 const WINDOW = 5;
-/** A single JSONL line can be large; beyond this it is skipped, not parsed. */
+/** A single JSONL line can be large; past this many bytes it is skipped, not parsed. */
 const MAX_REMAINDER = 1_048_576;
 /** Path-resolution attempts before a child degrades to "no live rate". */
 const MAX_PATH_ATTEMPTS = 40;
@@ -53,7 +53,8 @@ interface TailState {
 	path?: string;
 	pathAttempts: number;
 	offset: number;
-	remainder: string;
+	/** Undecoded bytes of the line still arriving. */
+	remainder: Buffer;
 	window: TimedMessage[];
 	/** Last seen mtime, to detect truncate-and-rewrite at the same size. */
 	mtimeMs?: number;
@@ -73,7 +74,7 @@ export class LiveChildTails {
 	/** Start tailing one running child. Returns false if already tracked. */
 	track(taskId: string, resolvePath: PathResolver): boolean {
 		if (this.tails.has(taskId)) return false;
-		this.tails.set(taskId, { pathAttempts: 0, offset: 0, remainder: "", window: [], resolvePath });
+		this.tails.set(taskId, { pathAttempts: 0, offset: 0, remainder: Buffer.alloc(0), window: [], resolvePath });
 		return true;
 	}
 
@@ -116,7 +117,7 @@ export class LiveChildTails {
 				// A vanished or unreadable file resets the child's window; its
 				// rate simply stops contributing until new lines arrive.
 				tail.offset = 0;
-				tail.remainder = "";
+				tail.remainder = Buffer.alloc(0);
 				tail.window = [];
 			}
 		}
@@ -135,7 +136,7 @@ export class LiveChildTails {
 			}
 			tail.path = path;
 			tail.offset = 0;
-			tail.remainder = "";
+			tail.remainder = Buffer.alloc(0);
 			tail.window = [];
 		}
 		const handle = await open(tail.path, "r");
@@ -146,21 +147,32 @@ export class LiveChildTails {
 				// Truncated, or truncated and rewritten at the same size: start
 				// over instead of reading garbage or missing the rewrite.
 				tail.offset = 0;
-				tail.remainder = "";
+				tail.remainder = Buffer.alloc(0);
 				tail.window = [];
 			}
 			tail.mtimeMs = stat.mtimeMs;
 			const length = Math.min(size - tail.offset, MAX_READ_BYTES);
 			if (length <= 0) return false;
 			const buffer = Buffer.allocUnsafe(length);
-			await handle.read(buffer, 0, length, tail.offset);
-			tail.offset += buffer.byteLength;
+			// Advance by what one read actually returned, never by the requested
+			// length: a short read would otherwise skip bytes and desync every
+			// later line at an arbitrary offset.
+			const { bytesRead } = await handle.read(buffer, 0, length, tail.offset);
+			if (bytesRead <= 0) return false;
+			tail.offset += bytesRead;
 			let changed = false;
-			const data = tail.remainder + buffer.toString("utf8");
-			const lines = data.split("\n");
-			// A chunk not ending in a newline holds its last piece until complete.
-			tail.remainder = data.endsWith("\n") ? "" : lines.pop() ?? "";
-			if (tail.remainder.length > MAX_REMAINDER) tail.remainder = "";
+			// Reassemble at byte level: a chunk boundary can fall inside a
+			// multi-byte UTF-8 character, so only complete lines are decoded and
+			// the rest is held as raw bytes until the shard arrives.
+			const data = Buffer.concat([tail.remainder, buffer.subarray(0, bytesRead)]);
+			const lines: string[] = [];
+			let start = 0;
+			for (let nl = data.indexOf(10, start); nl !== -1; start = nl + 1, nl = data.indexOf(10, start)) {
+				lines.push(data.subarray(start, nl).toString("utf8"));
+			}
+			// `start` indexes the bytes after the last newline: the partial line.
+			tail.remainder = data.subarray(start);
+			if (tail.remainder.length > MAX_REMAINDER) tail.remainder = Buffer.alloc(0);
 			for (const line of lines) {
 				const message = parseTimedLine(line);
 				if (!message) continue;

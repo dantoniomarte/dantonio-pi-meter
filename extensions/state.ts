@@ -13,8 +13,8 @@
  * assistant message `durationMs`, joined through the task record's
  * `sessionPath`); children without readable timing contribute tokens but not
  * time. Subagent events also carry task wall time (launchedAt -> settledAt),
- * which feeds the +N sa @R task-throughput segment (tool time included), a
- * different unit from any decode rate.
+ * kept as a persisted aggregate for bookkeeping; the line renders only the
+ * settled-task count, never a task-throughput rate.
  *
  * Field semantics follow pi's canonical usage split (see /session-info):
  * `input` is the uncached portion, `cacheRead` the tokens served from cache,
@@ -61,6 +61,22 @@ const MAX_PLAUSIBLE_WALL_MS = 86_400_000;
  */
 function sanitizeWall(wallMs: number): number {
 	return Number.isFinite(wallMs) && wallMs > 0 && wallMs <= MAX_PLAUSIBLE_WALL_MS ? Math.round(wallMs) : 0;
+}
+
+/**
+ * Cumulative decode time is a sum over the child's whole session; it can
+ * legitimately exceed a day of wall time, so it gets its own, much wider bound
+ * instead of the wall-time one.
+ */
+const MAX_PLAUSIBLE_TIMING_MS = 365 * 86_400_000;
+
+/**
+ * Persisted decode timing is only kept when it is a finite, positive duration
+ * below a year. Garbage leaves the child untimed (tokens still count) rather
+ * than poisoning the session average.
+ */
+function sanitizeTiming(timingMs: number): number {
+	return Number.isFinite(timingMs) && timingMs > 0 && timingMs <= MAX_PLAUSIBLE_TIMING_MS ? Math.round(timingMs) : 0;
 }
 
 export interface MeterState {
@@ -121,6 +137,22 @@ export function createState(): MeterState {
 		generationMs: 0,
 		timedOutput: 0,
 	};
+}
+
+/** Reset every mutable aggregate so a re-fired session_start cannot stack totals. */
+export function resetState(state: MeterState): void {
+	state.parent = emptyUsage();
+	state.children.clear();
+	state.childrenMs.clear();
+	state.childrenTiming.clear();
+	state.subagentMs = 0;
+	state.childTimingMs = 0;
+	state.childTimedOutput = 0;
+	state.subagents = 0;
+	state.liveChars = 0;
+	state.liveStartedAt = undefined;
+	state.generationMs = 0;
+	state.timedOutput = 0;
 }
 
 export function noteDelta(state: MeterState, chars: number, now: number): void {
@@ -299,10 +331,12 @@ export function applyChildSnapshot(state: MeterState, data: unknown): boolean {
 	const wallMs = typeof candidate.wallMs === "number" && Number.isFinite(candidate.wallMs)
 		? Math.max(0, Math.round(candidate.wallMs))
 		: 0;
-	// Persisted timing rides the same plausibility gate as wall time; a
-	// degenerate value leaves the child untimed instead of poisoning avg.
+	// Persisted timing is a SUM over the child's whole session, not a wall-time
+	// window, so it gets its own bound; a degenerate value leaves the child
+	// untimed instead of poisoning the session average.
 	let timing: ChildTiming | undefined;
-	const timingMs = typeof candidate.timingMs === "number" && Number.isFinite(candidate.timingMs) ? sanitizeWall(candidate.timingMs) : 0;
+	const rawTimingMs = typeof candidate.timingMs === "number" ? candidate.timingMs : 0;
+	const timingMs = sanitizeTiming(rawTimingMs);
 	const timedOutput = typeof candidate.timedOutput === "number" && Number.isFinite(candidate.timedOutput) ? Math.max(0, Math.round(candidate.timedOutput)) : 0;
 	if (timingMs > 0 && timedOutput > 0) timing = { generationMs: timingMs, timedOutput };
 	return setChild(state, candidate.taskId, usage, wallMs, timing);
@@ -400,15 +434,10 @@ export function foldTimingEntries(state: MeterState, entries: readonly unknown[]
 export interface Rates {
 	live?: number;
 	average?: number;
-	/** Aggregate settled-subagent task throughput (output tokens / wall seconds). */
-	subagent?: number;
 }
 
 /**
  * Live rate from streamed chars; session average from reported output / time.
- * `subagent` is the aggregate settled-task throughput: total child output over
- * total settled wall seconds. Task wall time includes queueing, thinking and
- * tool execution, so it reads lower than a decode rate by design.
  */
 export function rates(state: MeterState, now: number, charsPerToken = 4): Rates {
 	const liveMs = state.liveStartedAt === undefined ? 0 : Math.max(0, now - state.liveStartedAt);
@@ -419,10 +448,7 @@ export function rates(state: MeterState, now: number, charsPerToken = 4): Rates 
 	const generationMs = state.generationMs + state.childTimingMs;
 	const timedOutput = state.timedOutput + state.childTimedOutput;
 	const average = generationMs >= 250 && timedOutput > 0 ? timedOutput / (generationMs / 1000) : undefined;
-	let childOutput = 0;
-	for (const child of state.children.values()) childOutput += child.output;
-	const subagent = state.subagentMs >= 250 && childOutput > 0 ? childOutput / (state.subagentMs / 1000) : undefined;
-	return { live, average, subagent };
+	return { live, average };
 }
 
 export function totals(state: MeterState): Usage {

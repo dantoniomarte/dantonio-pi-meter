@@ -35,6 +35,8 @@ export interface CustomUsageProviderConfig {
 	provider: string;
 	url: string;
 	style: CustomUsageStyle;
+	/** Explicit per-entry opt-in for a plaintext LAN gateway over http. */
+	allowInsecure?: boolean;
 }
 
 const STYLES: Record<CustomUsageStyle, (payload: unknown, now: number) => ReturnType<typeof translateTorogozUsage>> = {
@@ -43,8 +45,20 @@ const STYLES: Record<CustomUsageStyle, (payload: unknown, now: number) => Return
 	"opencode-go": translateOpencodeUsage,
 };
 
-function isHttpUrl(value: unknown): value is string {
-	return typeof value === "string" && /^https?:\/\/[^\s]+$/i.test(value) && value.length <= 2048;
+/**
+ * https-only URL gate: a pasted config row must never send the provider's
+ * API key over plaintext or to credentials embedded in the URL itself.
+ * `allowInsecure` is the explicit opt-out for a LAN gateway.
+ */
+function isHttpUrl(value: unknown, allowInsecure = false): value is string {
+	if (typeof value !== "string" || value.length > 2048) return false;
+	try {
+		const parsed = new URL(value);
+		if (parsed.username !== "" || parsed.password !== "") return false;
+		return allowInsecure ? parsed.protocol === "http:" || parsed.protocol === "https:" : parsed.protocol === "https:";
+	} catch {
+		return false;
+	}
 }
 
 /** Parse and validate the settings blob; malformed entries are dropped. */
@@ -58,11 +72,12 @@ export function customUsageProviders(raw: unknown): CustomUsageProviderConfig[] 
 		if (!entry || typeof entry !== "object") continue;
 		const row = entry as Record<string, unknown>;
 		if (typeof row.provider !== "string" || row.provider.length === 0 || row.provider.length > 64) continue;
-		if (!isHttpUrl(row.url)) continue;
-		if (typeof row.style !== "string" || !(row.style in STYLES)) continue;
+		const allowInsecure = row.allowInsecure === true;
+		if (!isHttpUrl(row.url, allowInsecure)) continue;
+		if (typeof row.style !== "string" || !Object.hasOwn(STYLES, row.style)) continue;
 		if (seen.has(row.provider)) continue;
 		seen.add(row.provider);
-		parsed.push({ provider: row.provider, url: row.url, style: row.style as CustomUsageStyle });
+		parsed.push({ provider: row.provider, url: row.url, style: row.style as CustomUsageStyle, allowInsecure });
 	}
 	return parsed;
 }

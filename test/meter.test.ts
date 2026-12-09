@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compact, formatRate, renderLine, type Usage } from "../extensions/format.ts";
+import { compact, formatRate, renderLine, type MeterView, type Usage } from "../extensions/format.ts";
 import {
 	applyChildSnapshot,
 	AVG_TIMING_TYPE,
@@ -22,6 +22,10 @@ const zero: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 test("compact keeps the line short and stable", () => {
 	assert.equal(compact(0), "0");
 	assert.equal(compact(999), "999");
+	// The documented boundary: below 1,000 the plain integer is passed through
+	// untruncated, so a value just under the edge must not round up to "1000".
+	assert.equal(compact(999.6), "999");
+	assert.equal(compact(1_000), "1k");
 	assert.equal(compact(1_234), "1.2k");
 	assert.equal(compact(12_000), "12k");
 	assert.equal(compact(12_300_000), "12.3M");
@@ -62,6 +66,15 @@ test("idle line uses a dash instead of a fake zero rate", () => {
 	const line = renderLine({ totals: zero, subagents: 0 });
 	assert.match(line, /– tok\/s · avg –/);
 	assert.equal(line.includes("+"), false);
+});
+
+test("a live rate that rounds to zero renders the dash, never a fake 0", () => {
+	// A running child decoding below ~0.05 tok/s is measurable but does not
+	// round to a printable magnitude: the dash is honest, "0 tok/s" is a lie.
+	assert.equal(formatRate(0.04), "–");
+	assert.equal(formatRate(0.01), "–");
+	assert.equal(formatRate(0), "–");
+	assert.equal(formatRate(0.06), "0.1"); // above the display threshold: shown
 });
 
 test("parent usage and generation time produce the session average", () => {
@@ -144,24 +157,26 @@ test("dropChild removes a revoked subagent from the totals", () => {
 	assert.equal(dropChild(state, "never-seen"), false);
 });
 
-test("a child's wall time feeds the subagent task throughput", () => {
+test("a child's wall time feeds the settled-task aggregates", () => {
 	const state = createState();
-	// Task 1: 600 output tokens over 3,000 ms of wall time -> 200 tok/s.
+	// Task 1: 3,000 ms of wall time, 600 output tokens; task 2: 2,000 ms, 240.
 	noteChild(state, childEvent("task-1", { output: { state: "reported", value: 600 } }), 5_000, 2_000);
-	// Task 2: 240 output tokens over 2,000 ms -> 120 tok/s. Aggregate:
-	// 840 tokens / 5,000 ms = 168 tok/s (total over total, not the mean).
 	noteChild(state, childEvent("task-2", { output: { state: "reported", value: 240 } }), 4_000, 2_000);
+	// The aggregate is total wall time over total tokens (not the mean).
 	assert.equal(state.subagentMs, 5_000);
-	assert.equal(rates(state, 0).subagent, 168);
+	assert.equal(state.childrenMs.get("task-1"), 3_000);
+	assert.equal(state.childrenMs.get("task-2"), 2_000);
+	assert.equal(totals(state).output, 840);
 });
 
-test("subagent throughput drops with the revoked task's tokens and time", () => {
+test("dropping a revoked task removes its wall time and tokens from the aggregates", () => {
 	const state = createState();
 	noteChild(state, childEvent("task-1", { output: { state: "reported", value: 600 } }), 5_000, 2_000);
 	noteChild(state, childEvent("task-2", { output: { state: "reported", value: 240 } }), 4_000, 2_000);
 	assert.equal(dropChild(state, "task-1"), true);
 	assert.equal(state.subagentMs, 2_000);
-	assert.equal(rates(state, 0).subagent, 120);
+	assert.equal(state.childrenMs.has("task-1"), false);
+	assert.equal(totals(state).output, 240);
 });
 
 test("a replacement snapshot replaces wall time instead of stacking it", () => {
@@ -171,27 +186,45 @@ test("a replacement snapshot replaces wall time instead of stacking it", () => {
 	// replaced, never added to (stacking would make subagentMs 6,000).
 	noteChild(state, childEvent("task-1", { output: { state: "reported", value: 900 } }), 9_000, 6_000);
 	assert.equal(state.subagentMs, 3_000);
-	assert.equal(rates(state, 0).subagent, 300);
+	assert.equal(state.childrenMs.get("task-1"), 3_000);
 });
 
-test("subagent throughput is undefined without settled tasks or wall time", () => {
+test("a degenerate window stores no wall time even when tokens arrive", () => {
 	const state = createState();
-	assert.equal(rates(state, 0).subagent, undefined);
+	assert.equal(state.subagentMs, 0);
 	// A degenerate window (settle at launch, or settle before launch) stores no
-	// time, so the rate stays undefined even with tokens present.
+	// time, so the aggregate stays at zero while the tokens still count.
 	noteChild(state, childEvent("task-1", { output: { state: "reported", value: 600 } }), 5_000, 5_000);
 	assert.equal(state.subagentMs, 0);
+	assert.equal(state.childrenMs.has("task-1"), false);
 	noteChild(state, childEvent("task-2", { output: { state: "reported", value: 600 } }), 4_000, 5_000);
-	assert.equal(rates(state, 0).subagent, undefined);
+	assert.equal(state.subagentMs, 0);
+	assert.equal(totals(state).output, 1_200);
 });
 
-test("renderLine shows subagent throughput beside the count marker", () => {
-	const line = renderLine({ totals: zero, subagents: 2, subagentRate: 14.2 });
-	assert.match(line, /\+2 sa @14\.2/);
-	// Count-only stays in the old shape.
-	const countOnly = renderLine({ totals: zero, subagents: 2 });
-	assert.match(countOnly, /\+2 sa$/);
-	assert.equal(countOnly.includes("@"), false);
+test("renderLine shows the subagent count without a rate marker", () => {
+	// A stale caller still carrying the removed subagentRate cannot reintroduce
+	// "@14.2": the renderer ignores the field and the marker stays count-only.
+	const stale = { totals: zero, subagents: 2, subagentRate: 14.2 } as MeterView;
+	const line = renderLine(stale);
+	assert.match(line, /\+2 sa$/);
+	assert.equal(line.includes("@"), false);
+});
+
+test("MeterView no longer carries a subagent rate", () => {
+	// Compile-time guard: the field is gone, so an object passing it is a type
+	// error. The directive errors today (unused) and is consumed after the
+	// removal, which keeps the removed field from creeping back.
+	// @ts-expect-error subagentRate was removed from MeterView (issue #10)
+	const view: MeterView = { totals: zero, subagents: 2, subagentRate: 14.2 };
+	assert.equal(view.subagents, 2);
+	assert.deepEqual(view.totals, zero);
+});
+
+test("the count-only marker is stable across renders", () => {
+	const view: MeterView = { totals: zero, subagents: 2 };
+	assert.equal(renderLine(view), renderLine(view));
+	assert.equal(renderLine({ totals: zero, subagents: 2 }), renderLine({ totals: zero, subagents: 2 }));
 });
 
 test("foldEntries seeds parent totals from a resumed session's entries", () => {
@@ -299,7 +332,7 @@ test("persisted wall time replaces instead of stacking", () => {
 	foldChildEntries(state, [childEntry("t1", { output: 600, wallMs: 5_000 })]);
 	foldChildEntries(state, [childEntry("t1", { output: 900, wallMs: 8_000 })]);
 	assert.equal(state.subagentMs, 8_000);
-	assert.equal(rates(state, 0).subagent, 112.5);
+	assert.equal(state.childrenMs.get("t1"), 8_000);
 });
 
 test("parent fold and child fold compose without double counting", () => {
@@ -333,7 +366,7 @@ test("implausible persisted wall time is dropped, tokens still count", () => {
 	assert.equal(state.subagents, 1);
 	assert.deepEqual(totals(state), { input: 0, output: 600, cacheRead: 0, cacheWrite: 0 });
 	assert.equal(state.subagentMs, 0);
-	assert.equal(rates(state, 0).subagent, undefined);
+	assert.equal(state.childrenMs.has("t1"), false);
 });
 
 test("wall time up to one day stays plausible, beyond it is dropped", () => {
@@ -343,6 +376,31 @@ test("wall time up to one day stays plausible, beyond it is dropped", () => {
 	assert.equal(applyChildSnapshot(state, { taskId: "t2", output: 600, wallMs: 86_400_001 }), true);
 	assert.equal(state.childrenMs.has("t2"), false);
 	assert.equal(state.subagentMs, 86_400_000);
+});
+
+// --- cumulative decode timing plausibility -------------------------------
+
+test("cumulative decode timing may exceed a day and still counts", () => {
+	const state = createState();
+	// 30 hours of summed per-message decode time: legitimate for a long child
+	// session, so it must not hit the one-day *wall-time* plausibility cap.
+	assert.equal(applyChildSnapshot(state, { taskId: "t1", output: 600, timingMs: 108_000_000, timedOutput: 500 }), true);
+	assert.equal(state.childTimingMs, 108_000_000);
+	assert.equal(state.childTimedOutput, 500);
+	// It participates in the combined average: 500 tokens over 30 h of decode.
+	assert.equal(rates(state, 0).average, 500 / 108_000);
+});
+
+test("degenerate persisted decode timing is still dropped", () => {
+	const state = createState();
+	assert.equal(applyChildSnapshot(state, { taskId: "t1", output: 600, timingMs: Number.NaN, timedOutput: 500 }), true);
+	assert.equal(state.childTimingMs, 0);
+	assert.equal(applyChildSnapshot(state, { taskId: "t2", output: 600, timingMs: -5, timedOutput: 500 }), true);
+	assert.equal(state.childTimingMs, 0);
+	// Past the one-year ceiling: garbage, not a session's decode time.
+	assert.equal(applyChildSnapshot(state, { taskId: "t3", output: 600, timingMs: 365 * 86_400_000 + 1, timedOutput: 500 }), true);
+	assert.equal(state.childTimingMs, 0);
+	assert.equal(state.childTimedOutput, 0);
 });
 
 // --- average timing persistence -------------------------------------------

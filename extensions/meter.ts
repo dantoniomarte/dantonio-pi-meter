@@ -5,9 +5,11 @@
  * cache read and cache write, plus a live tokens/second, a session average,
  * and the settled-subagent task throughput beside the count marker.
  *
- * Render cost: the line is a cached string. It is rebuilt at most 4 times per
- * second while the parent streams, once when a response or subagent settles,
- * and never on a clock. The TUI diffs by line, so an unchanged string writes
+ * Render cost: the widget is registered once per session, and its component
+ * reads a mutable line, so a paint never re-registers it. The line is rebuilt
+ * at most 4 times per second while the parent streams, once when a response or
+ * subagent settles, and never on a clock; a rebuild only mutates the line and
+ * requests a render, and the TUI diffs by line, so an unchanged string writes
  * nothing to the terminal.
  *
  * Subagent tokens are persisted as custom session entries at settle time and
@@ -33,25 +35,50 @@ import {
 	noteDelta,
 	persistTiming,
 	rates,
+	resetState,
 	totals,
 	type ChildSnapshotData,
-	type GenerationTiming,
 	type MeterState,
 	setChildTiming,
 } from "./state.ts";
 
 const WIDGET_KEY = "dantonio-pi-meter";
 const TICK_MS = 250;
+/** Timing entries ride a cadence: one per TIMING_PERSIST_CADENCE timed responses, always flushed on shutdown. */
+const TIMING_PERSIST_CADENCE = 10;
+
+/**
+ * Tick source for the live line. Injectable so wiring tests can drive the
+ * cadence deterministically; the default is the host process's setInterval.
+ */
+export interface TickScheduler {
+	start(callback: () => void, ms: number): unknown;
+	stop(handle: unknown): void;
+}
+
+const defaultTickScheduler: TickScheduler = {
+	start(callback, ms) {
+		return setInterval(callback, ms);
+	},
+	stop(handle) {
+		clearInterval(handle as ReturnType<typeof setInterval>);
+	},
+};
 
 /**
  * Children restored from older snapshots may carry no decode timing; read it
  * from their session JSONL once at session start, never blocking the line.
+ * These tasks settled long ago, so the reads run in parallel and single-attempt:
+ * nothing is left to race, and retrying would only add latency to the paint.
  */
 async function backfillChildTiming(state: MeterState, agentHome: string): Promise<boolean> {
+	const results = await Promise.all(
+		[...state.children.keys()]
+			.filter((taskId) => !state.childrenTiming.has(taskId))
+			.map(async (taskId) => ({ taskId, timing: await readChildTimingRetried(agentHome, taskId, { retries: 1 }) })),
+	);
 	let changed = false;
-	for (const taskId of [...state.children.keys()]) {
-		if (state.childrenTiming.has(taskId)) continue;
-		const timing = await readChildTimingRetried(agentHome, taskId);
+	for (const { taskId, timing } of results) {
 		// The task can be revoked while we read; re-check before folding.
 		if (timing && setChildTiming(state, taskId, timing)) changed = true;
 	}
@@ -74,6 +101,8 @@ interface ChildMetricsEvent {
 }
 
 const CHILD_METRICS_EVENT = "gentle:runtime-metrics:child/v1";
+/** Settle-time retry budget: the task record lands a beat after the metrics event. */
+const TIMING_SETTLE_RETRIES = 10;
 const CHILD_METRICS_REVOKED = "gentle:runtime-metrics:revoked/v1";
 
 /** gentle-pi's task-status notification: the only launch/run signal on the bus. */
@@ -83,7 +112,8 @@ interface ChildStatusEvent {
 	event?: string;
 }
 const CHILD_STATUS_EVENT = "gentle-pi:notification:source";
-const CHILD_TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "timed_out"]);
+/** Statuses that mean the child is still producing; every other spelling ends its tail. */
+const CHILD_RUNNING_STATUSES = new Set(["queued", "running", "waiting"]);
 
 function persistChild(state: MeterState, taskId: string, appendEntry: (customType: string, data?: unknown) => void): void {
 	const snapshot = state.children.get(taskId);
@@ -109,13 +139,19 @@ function persistChild(state: MeterState, taskId: string, appendEntry: (customTyp
 	}
 }
 
-export default function meterExtension(pi: ExtensionAPI): void {
+export default function meterExtension(pi: ExtensionAPI, scheduler: TickScheduler = defaultTickScheduler): void {
 	const state = createState();
 	let ctx: ExtensionContext | undefined;
-	let cached = "";
-	let timer: ReturnType<typeof setInterval> | undefined;
-	/** Last cumulative timing appended to the session, to skip no-op entries. */
-	let persistedTiming: GenerationTiming = { generationMs: 0, timedOutput: 0 };
+	/** The line the installed widget renders; paint mutates it in place. */
+	let currentLine = "";
+	/** Render request of the installed widget, or undefined until it is installed. */
+	let requestRender: (() => void) | undefined;
+	/** The context the widget is currently installed on. */
+	let widgetCtx: ExtensionContext | undefined;
+	let widgetInstalled = false;
+	let timer: unknown;
+	/** Timed responses since the last appended timing entry. */
+	let responsesSinceTimingPersist = 0;
 	/** Child session home, resolved once per session (mirrors gentle-pi). */
 	let agentHome: string | undefined;
 	/** Live decode tails for running children; driven by the render cadence. */
@@ -123,33 +159,50 @@ export default function meterExtension(pi: ExtensionAPI): void {
 
 	const appendEntry = typeof pi.appendEntry === "function" ? pi.appendEntry.bind(pi) : undefined;
 
-	function paint(force = false): void {
+	/**
+	 * The host disposes and replaces the stored component on every setWidget
+	 * call, and then calls that one component's render() on every render pass.
+	 * Installing once with a component that reads currentLine is therefore
+	 * enough: a repaint only needs a render request, never a re-registration.
+	 */
+	function installWidget(): void {
 		if (!ctx?.hasUI) return;
-		const now = Date.now();
-		const speed = rates(state, now);
-		const line = renderLine({ totals: totals(state), subagents: state.subagents, live: speed.live, average: speed.average, subagentRate: speed.subagent, childLive: tails.rate() });
-		if (!force && line === cached) return;
-		cached = line;
+		if (widgetInstalled && widgetCtx === ctx) return;
 		try {
-			ctx.ui.setWidget(WIDGET_KEY, (_tui, theme) => ({
-				render(width: number): string[] {
-					return [truncateToWidth(theme.fg("muted", line), width)];
-				},
-				invalidate(): void {},
-			}), { placement: "aboveEditor" });
+			ctx.ui.setWidget(WIDGET_KEY, (tui, theme) => {
+				requestRender = () => tui.requestRender?.();
+				return {
+					render(width: number): string[] {
+						return [truncateToWidth(theme.fg("muted", currentLine), width)];
+					},
+					invalidate(): void {},
+				};
+			}, { placement: "aboveEditor" });
+			widgetInstalled = true;
+			widgetCtx = ctx;
 		} catch {
 			// A meter must never take the session down.
 		}
 	}
 
+	function paint(force = false): void {
+		if (!ctx?.hasUI) return;
+		const now = Date.now();
+		const speed = rates(state, now);
+		const line = renderLine({ totals: totals(state), subagents: state.subagents, live: speed.live, average: speed.average, childLive: tails.rate() });
+		if (!force && line === currentLine) return;
+		currentLine = line;
+		requestRender?.();
+	}
+
 	function ensureTick(): void {
-		if (timer || !ctx?.hasUI) return;
+		if (timer !== undefined || !ctx?.hasUI) return;
 		if (state.liveStartedAt === undefined && tails.size === 0) return;
-		timer = setInterval(() => {
+		timer = scheduler.start(() => {
 			const parentStreaming = state.liveStartedAt !== undefined;
 			const childStreaming = tails.size > 0;
 			if (!parentStreaming && !childStreaming) {
-				clearInterval(timer);
+				scheduler.stop(timer);
 				timer = undefined;
 				return;
 			}
@@ -167,27 +220,50 @@ export default function meterExtension(pi: ExtensionAPI): void {
 	}
 
 	function stopTick(): void {
-		if (!timer) return;
-		clearInterval(timer);
+		if (timer === undefined) return;
+		scheduler.stop(timer);
 		timer = undefined;
 	}
 
 	pi.on("session_start", async (_event, next) => {
 		ctx = next;
+		// Install before the first paint: the widget renders currentLine, and a
+		// new session arrives with a new context that needs its own install.
+		installWidget();
+		// A re-fired session_start (reload, resume in place) rebuilds the
+		// totals from the entries instead of stacking them onto the old fold.
+		resetState(state);
+		responsesSinceTimingPersist = 0;
 		// A resumed or reloaded session must start from its full history, not
 		// from the moment this process came up.
+		let entries: readonly unknown[] | undefined;
 		try {
-			const entries = ctx.sessionManager.getEntries();
-			foldEntries(state, entries);
-			// Restores the child snapshots persisted at settle time, so the
-			// subagent totals survive resume and reload, plus the cumulative
-			// avg timing so the session average also survives.
-			foldChildEntries(state, entries);
-			foldTimingEntries(state, entries);
+			entries = ctx.sessionManager.getEntries();
 		} catch {
 			// Bootstrap is best-effort; live events still accrue.
 		}
-		persistedTiming = { generationMs: state.generationMs, timedOutput: state.timedOutput };
+		if (entries !== undefined) {
+			// Every fold is independent: one malformed stream must not hide the
+			// totals the other persisted streams still carry.
+			try {
+				foldEntries(state, entries);
+			} catch {
+				// Parent totals stay as live events accrue.
+			}
+			// Restores the child snapshots persisted at settle time, so the
+			// subagent totals survive resume and reload, plus the cumulative
+			// avg timing so the session average also survives.
+			try {
+				foldChildEntries(state, entries);
+			} catch {
+				// Child totals stay as bus events accrue.
+			}
+			try {
+				foldTimingEntries(state, entries);
+			} catch {
+				// Timing stays live-only.
+			}
+		}
 		agentHome = resolveAgentHome();
 		// Snapshots restored from older sessions (or persisted untimed) get their
 		// decode timing from disk, fire-and-forget: the line paints when it lands.
@@ -227,11 +303,13 @@ export default function meterExtension(pi: ExtensionAPI): void {
 	pi.on("message_end", async (event) => {
 		const update = event as AssistantEvent;
 		if (update.message?.role === "assistant") {
-			stopTick();
 			endParentResponse(state, update.message.usage, Date.now());
-			// Cumulative snapshot per timed response: the last entry wins on fold.
-			if (appendEntry && persistTiming(state, appendEntry)) {
-				persistedTiming = { generationMs: state.generationMs, timedOutput: state.timedOutput };
+			// Timing entries are cumulative and last-wins on fold, so one entry per
+			// cadence (plus the shutdown flush) restores the average without
+			// growing the session file by a block per response.
+			responsesSinceTimingPersist += 1;
+			if (appendEntry && responsesSinceTimingPersist >= TIMING_PERSIST_CADENCE && persistTiming(state, appendEntry)) {
+				responsesSinceTimingPersist = 0;
 			}
 			paint(true);
 			return;
@@ -256,13 +334,20 @@ export default function meterExtension(pi: ExtensionAPI): void {
 	pi.events?.on?.(CHILD_STATUS_EVENT, (value: unknown) => {
 		const event = value as ChildStatusEvent | null;
 		if (!event || typeof event.taskId !== "string" || event.taskId.length === 0) return;
-		if (agentHome === undefined) return;
-		if (typeof event.status === "string" && CHILD_TERMINAL_STATUSES.has(event.status)) {
+		// A status-less notification carries no lifetime signal: leave the tail
+		// state exactly as it is instead of starting or ending one.
+		if (typeof event.status !== "string") return;
+		// Cleanup runs above the agent-home guard: any spelling outside the
+		// running set must stop the tail (and its tick), even if the home is not
+		// resolved yet. The running set is an allowlist, so unknown terminal
+		// spellings clean up by default instead of being silently ignored.
+		if (!CHILD_RUNNING_STATUSES.has(event.status)) {
 			// Settled children stop contributing a live rate; their decode timing
 			// folds into avg through the metrics path below.
 			if (tails.untrack(event.taskId)) paint(true);
 			return;
 		}
+		if (agentHome === undefined) return;
 		if (tails.track(event.taskId, () => readChildSessionPath(agentHome!, event.taskId!))) {
 			paint(true);
 			ensureTick();
@@ -271,6 +356,13 @@ export default function meterExtension(pi: ExtensionAPI): void {
 
 	pi.events?.on?.(CHILD_METRICS_EVENT, async (value: unknown) => {
 		const event = value as ChildMetricsEvent | null;
+		// Validate before awaiting: an event with no usable task id cannot win a
+		// disk-join race, so it must paint immediately instead of sleeping out
+		// the settle retry budget.
+		const taskId =
+			event !== null && typeof event === "object" && typeof (event as ChildMetricsEvent).taskId === "string" && (event as ChildMetricsEvent).taskId.length > 0
+				? (event as ChildMetricsEvent).taskId
+				: undefined;
 		// gentle-pi emits launchedAt on its performance.now() monotonic clock
 		// (uptime ms, not epoch), so the settle edge must use the same clock;
 		// mixing in Date.now() once produced ~1.795e12 ms wall windows.
@@ -278,7 +370,7 @@ export default function meterExtension(pi: ExtensionAPI): void {
 		// Decode timing comes from the child's session JSONL on disk; the host
 		// writes the task record right after this event, so the join retries a
 		// bounded number of times before degrading to an untimed child.
-		const timing = event && agentHome !== undefined ? await readChildTimingRetried(agentHome, event.taskId) : undefined;
+		const timing = taskId !== undefined && agentHome !== undefined ? await readChildTimingRetried(agentHome, taskId, { retries: TIMING_SETTLE_RETRIES }) : undefined;
 		// The task settled: its live tail ends here even if the status
 		// notification raced ahead of or behind this event.
 		const wasLive = tails.untrack(event?.taskId ?? "");
@@ -304,6 +396,19 @@ export default function meterExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async () => {
 		stopTick();
 		tails.clear();
+		// Flush the cumulative timing: the cadence may not have reached its
+		// next persist, and folding is last-wins so one entry suffices.
+		if (appendEntry) persistTiming(state, appendEntry);
+		// The installed component outlives this instance otherwise: drop it so a
+		// reload never leaves a frozen line above the editor.
+		try {
+			ctx?.ui.setWidget(WIDGET_KEY, undefined);
+		} catch {
+			// Shutdown cleanup is best-effort.
+		}
+		widgetInstalled = false;
+		widgetCtx = undefined;
+		requestRender = undefined;
 		ctx = undefined;
 	});
 }

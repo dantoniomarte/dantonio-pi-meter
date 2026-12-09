@@ -50,6 +50,18 @@ export function clampPercent(value: number): number {
 	return Math.max(0, Math.min(100, value));
 }
 
+/**
+ * A provider-supplied label safe for the panel: strings only, control
+ * characters (C0/C1) stripped, whitespace collapsed, length bounded.
+ * Everything else answers undefined — never invent display text.
+ */
+export function safeLabel(value: unknown, max = 48): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const cleaned = value.replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim();
+	if (cleaned.length === 0) return undefined;
+	return cleaned.length <= max ? cleaned : cleaned.slice(0, max - 1) + "…";
+}
+
 /** ISO 8601 string (or epoch milliseconds) to epoch milliseconds, else null. */
 export function isoToMs(value: unknown): number | null {
 	if (typeof value === "string") {

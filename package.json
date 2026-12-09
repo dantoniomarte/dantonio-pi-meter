@@ -1,6 +1,6 @@
 {
   "name": "dantonio-pi-meter",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "One subtle line above the Pi editor: session token totals (orchestrator + settled subagents), live/session tokens per second including subagents, and subscription usage sources for the alt+u panel (torogoz, OpenCode Go, OpenRouter, custom).",
   "type": "module",
   "license": "MIT",
@@ -25,6 +25,7 @@
   "files": [
     "extensions",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "pi": {
@@ -33,13 +34,20 @@
     ]
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test test/*.test.ts"
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && node --experimental-strip-types --test test/*.test.ts"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@earendil-works/pi-tui": "^1.8.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@earendil-works/pi-tui": "^1.8.0",
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
   }
 }
