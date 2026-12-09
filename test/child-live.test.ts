@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, appendFileSync, truncateSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -125,6 +126,93 @@ test("a truncated file resets the tail instead of reading garbage", async () => 
 		appendFileSync(path, assistantLine(60, 3_000) + "\n", "utf8");
 		assert.equal(await tails.tick(), true);
 		assert.equal(tails.rate(), 20); // recounted from the reset file only
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// --- overlapping ticks (re-entrancy) ------------------------------------------
+
+test("a tick that starts while the previous read is still pending reads nothing", async () => {
+	const { dir, path } = tempSession();
+	try {
+		// Three timed messages with distinct rates, so a duplicated window changes
+		// the aggregate and the window stays observable through rate().
+		appendFileSync(path, assistantLine(1_000, 1_000) + "\n", "utf8");
+		appendFileSync(path, assistantLine(100, 1_000) + "\n", "utf8");
+		appendFileSync(path, assistantLine(100, 1_000) + "\n", "utf8");
+
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let readEntered!: () => void;
+		const entered = new Promise<void>((resolve) => {
+			readEntered = resolve;
+		});
+		let opens = 0;
+		let reads = 0;
+		const tails = new LiveChildTails({
+			openFile: async (file) => {
+				opens += 1;
+				const handle = await open(file, "r");
+				return {
+					stat: () => handle.stat(),
+					read: async (buffer, offset, length, position) => {
+						reads += 1;
+						// Hold the first read open, so the second tick provably starts
+						// while the first one is still reading the same offset.
+						if (reads === 1) {
+							readEntered();
+							await gate;
+						}
+						return handle.read(buffer, offset, length, position);
+					},
+					close: () => handle.close(),
+				};
+			},
+		});
+		tails.track("t1", async () => path);
+		const first = tails.tick();
+		await entered;
+		// The meter fires ticks without awaiting them: this beat lands while the
+		// first tick is still reading.
+		const second = tails.tick();
+		assert.equal(await second, false, "the beat that overlaps a pending read counts nothing");
+		assert.equal(opens, 1, "the pending tick's file is not opened a second time");
+		assert.equal(reads, 1, "the overlapping beat reads no tail at all");
+		release();
+		assert.equal(await first, true, "the pending tick still counts its lines");
+		// Window and offset as from a single tick over the same bytes: 1200 tokens
+		// over 3 s (400 tok/s), never the duplicated 1400 tokens over 5 s (280).
+		assert.equal(tails.rate(), 400);
+		// The offset advanced once, not twice: a beat with no new bytes is a no-op.
+		assert.equal(await tails.tick(), false);
+		// A skipped beat leaves nothing behind: the next tick reads the new bytes.
+		appendFileSync(path, assistantLine(600, 1_000) + "\n", "utf8");
+		assert.equal(await tails.tick(), true);
+		assert.equal(tails.rate(), 450); // 1800 tokens over 4 s
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a failed read does not leave the in-flight guard latched", async () => {
+	const { dir, path } = tempSession();
+	try {
+		appendFileSync(path, assistantLine(100, 2_000) + "\n", "utf8");
+		let opens = 0;
+		const tails = new LiveChildTails({
+			openFile: async (file) => {
+				opens += 1;
+				if (opens === 1) throw new Error("EBUSY");
+				return open(file, "r");
+			},
+		});
+		tails.track("t1", async () => path);
+		assert.equal(await tails.tick(), false); // the failed beat counts nothing
+		assert.equal(await tails.tick(), true); // and the next beat still reads
+		assert.equal(tails.rate(), 50);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

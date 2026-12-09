@@ -63,6 +63,28 @@ interface TailState {
 
 type PathResolver = () => Promise<string | null | undefined>;
 
+/** The slice of a file handle a tail needs; a test can wrap it to hold a read. */
+export interface TailFileHandle {
+	stat(): Promise<{ size: number; mtimeMs: number }>;
+	read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
+	close(): Promise<void>;
+}
+
+/** Opens one child session file for reading. */
+export type TailOpener = (path: string) => Promise<TailFileHandle>;
+
+const defaultOpenFile: TailOpener = (path) => open(path, "r");
+
+/** Knobs for the incremental reads. */
+export interface LiveChildTailsOptions {
+	/**
+	 * Injectable file opener: the default opens the session file read-only.
+	 * Tests wrap the handle to hold one read in flight, which is the only way
+	 * to observe a tick that starts while the previous one is still reading.
+	 */
+	openFile?: TailOpener;
+}
+
 /**
  * Incremental JSONL tails for running children. The meter drives `tick()` on
  * its render cadence (only while children are tracked — never on an idle
@@ -70,6 +92,13 @@ type PathResolver = () => Promise<string | null | undefined>;
  */
 export class LiveChildTails {
 	private tails = new Map<string, TailState>();
+	private readonly openFile: TailOpener;
+	/** True while one `tick()` is still reading; the re-entrancy guard below. */
+	private ticking = false;
+
+	constructor(options: LiveChildTailsOptions = {}) {
+		this.openFile = options.openFile ?? defaultOpenFile;
+	}
 
 	/** Start tailing one running child. Returns false if already tracked. */
 	track(taskId: string, resolvePath: PathResolver): boolean {
@@ -107,21 +136,42 @@ export class LiveChildTails {
 	/**
 	 * Read every tracked child's new lines once. Returns true when any timed
 	 * message was counted (so the caller repaints), false otherwise.
+	 *
+	 * Re-entrancy: the meter fires this on a 250 ms cadence without awaiting it,
+	 * so a slow read can still be in flight when the next beat arrives. Two
+	 * overlapping ticks would read the same offset (it only advances once an
+	 * awaited read returns), pushing the same lines into the window twice and
+	 * inflating the child rate, and would each add their own byte count onto
+	 * the offset, leaving it past a line boundary. A beat that finds a tick in
+	 * flight is therefore skipped — it returns false without touching any tail —
+	 * rather than queued: awaiting the pending tick and then re-reading would
+	 * stack one read burst per slow disk, while a skip loses nothing, because
+	 * the offset only advances on completed reads, so the next beat still sees
+	 * every byte this one skipped, and the pending tick reports (and repaints) on
+	 * its own when it lands.
 	 */
 	async tick(): Promise<boolean> {
-		let changed = false;
-		for (const [taskId, tail] of [...this.tails]) {
-			try {
-				changed = (await this.tickOne(taskId, tail)) || changed;
-			} catch {
-				// A vanished or unreadable file resets the child's window; its
-				// rate simply stops contributing until new lines arrive.
-				tail.offset = 0;
-				tail.remainder = Buffer.alloc(0);
-				tail.window = [];
+		if (this.ticking) return false;
+		this.ticking = true;
+		try {
+			let changed = false;
+			for (const [taskId, tail] of [...this.tails]) {
+				try {
+					changed = (await this.tickOne(taskId, tail)) || changed;
+				} catch {
+					// A vanished or unreadable file resets the child's window; its
+					// rate simply stops contributing until new lines arrive.
+					tail.offset = 0;
+					tail.remainder = Buffer.alloc(0);
+					tail.window = [];
+				}
 			}
+			return changed;
+		} finally {
+			// Cleared on every path, including a thrown read, so one bad beat can
+			// never wedge the line's child rate for good.
+			this.ticking = false;
 		}
-		return changed;
 	}
 
 	private async tickOne(taskId: string, tail: TailState): Promise<boolean> {
@@ -139,7 +189,7 @@ export class LiveChildTails {
 			tail.remainder = Buffer.alloc(0);
 			tail.window = [];
 		}
-		const handle = await open(tail.path, "r");
+		const handle = await this.openFile(tail.path);
 		try {
 			const stat = await handle.stat();
 			const size = stat.size;
