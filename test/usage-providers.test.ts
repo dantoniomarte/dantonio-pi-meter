@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { mock, test } from "node:test";
 import {
 	USAGE_SOURCE_EVENT,
 	USAGE_SOURCE_SCHEMA,
@@ -432,4 +432,56 @@ test("a source fetch translates a live provider response", async () => {
 	assert.equal(usage.provider, "opencode");
 	assert.equal(calledUrl, OPENCODE_USAGE_URL);
 	assert.equal(calledAuth, "Bearer sk-test");
+});
+
+// --- advisory follow-ups: surfaced diagnostics, private-host scope, code-point truncation ---
+
+test("a dropped row warns with its provider name and the reason", () => {
+	const warn = mock.method(console, "warn");
+	try {
+		customUsageProviders({
+			usageProviders: [
+				{ provider: "plaintext", url: "http://example.com/x", style: "openrouter" },
+				{ provider: "bad-style", url: "https://ok.example/v1/usage", style: "anthropic" },
+			],
+		});
+		const messages = warn.mock.calls.map((c) => String(c.arguments[0]));
+		assert.equal(messages.length, 2);
+		assert.ok(messages[0].includes("plaintext"), messages[0]);
+		assert.ok(messages[0].includes("http"), messages[0]);
+		assert.ok(messages[1].includes("bad-style"), messages[1]);
+		assert.ok(messages[1].includes("style"), messages[1]);
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("allowInsecure on a public host is dropped with a diagnostic", () => {
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [{ provider: "pub", url: "http://example.com/x", allowInsecure: true, style: "openrouter" }],
+		});
+		assert.deepEqual(parsed, []);
+		assert.ok(warn.mock.calls.some((c) => String(c.arguments[0]).includes("private")), "expected a private-host diagnostic");
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("allowInsecure keeps a private LAN gateway", () => {
+	const parsed = customUsageProviders({
+		usageProviders: [{ provider: "lan", url: "http://192.168.1.10:3000/x", allowInsecure: true, style: "openrouter" }],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["lan"]);
+});
+
+test("safeLabel truncates by code points, never splitting a surrogate pair", () => {
+	// 47 ASCII + one emoji: 49 UTF-16 units but 48 code points — fits, intact.
+	const label = "a".repeat(47) + "\u{1F3AF}";
+	assert.equal(safeLabel(label), label);
+	// 50 ASCII + emoji: 51 code points — truncated to 47 points + ellipsis;
+	// the emoji is dropped whole instead of leaving a lone surrogate.
+	const long = "a".repeat(50) + "\u{1F3AF}";
+	assert.equal(safeLabel(long), "a".repeat(47) + "…");
 });

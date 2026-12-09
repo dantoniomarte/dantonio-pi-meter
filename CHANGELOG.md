@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.1] - 2026-12-09
+
+Advisory follow-ups from the native review of the usage hardening (receipt of commit 3f65743).
+
+### Added
+- A diagnostic warning for every dropped `usageProviders` settings row, naming the provider and the reason (plaintext URL, embedded credentials, unknown style, duplicate name): a silently emptied panel is now a visible config error.
+
+### Changed
+- `allowInsecure` is honored only for loopback and RFC 1918 private hosts (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, localhost): it is a LAN-gateway escape hatch, not a public-plaintext permit. A public host with `allowInsecure: true` is dropped with its own diagnostic.
+
+### Fixed
+- `safeLabel` truncates by code points: a label whose boundary falls inside an astral character (emoji) keeps the character intact instead of emitting a lone UTF-16 surrogate.
+
 ## [0.6.0] - 2026-12-09
 
 Audit remediation (Gitea issues #3-#10): every finding of the 2026-12-09 audit, verified with RED-first tests.
