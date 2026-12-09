@@ -33,6 +33,7 @@ import {
 	noteDelta,
 	persistTiming,
 	rates,
+	resetState,
 	totals,
 	type ChildSnapshotData,
 	type GenerationTiming,
@@ -42,6 +43,24 @@ import {
 
 const WIDGET_KEY = "dantonio-pi-meter";
 const TICK_MS = 250;
+
+/**
+ * Tick source for the live line. Injectable so wiring tests can drive the
+ * cadence deterministically; the default is the host process's setInterval.
+ */
+export interface TickScheduler {
+	start(callback: () => void, ms: number): unknown;
+	stop(handle: unknown): void;
+}
+
+const defaultTickScheduler: TickScheduler = {
+	start(callback, ms) {
+		return setInterval(callback, ms);
+	},
+	stop(handle) {
+		clearInterval(handle as ReturnType<typeof setInterval>);
+	},
+};
 
 /**
  * Children restored from older snapshots may carry no decode timing; read it
@@ -83,7 +102,8 @@ interface ChildStatusEvent {
 	event?: string;
 }
 const CHILD_STATUS_EVENT = "gentle-pi:notification:source";
-const CHILD_TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "timed_out"]);
+/** Statuses that mean the child is still producing; every other spelling ends its tail. */
+const CHILD_RUNNING_STATUSES = new Set(["queued", "running", "waiting"]);
 
 function persistChild(state: MeterState, taskId: string, appendEntry: (customType: string, data?: unknown) => void): void {
 	const snapshot = state.children.get(taskId);
@@ -109,11 +129,11 @@ function persistChild(state: MeterState, taskId: string, appendEntry: (customTyp
 	}
 }
 
-export default function meterExtension(pi: ExtensionAPI): void {
+export default function meterExtension(pi: ExtensionAPI, scheduler: TickScheduler = defaultTickScheduler): void {
 	const state = createState();
 	let ctx: ExtensionContext | undefined;
 	let cached = "";
-	let timer: ReturnType<typeof setInterval> | undefined;
+	let timer: unknown;
 	/** Last cumulative timing appended to the session, to skip no-op entries. */
 	let persistedTiming: GenerationTiming = { generationMs: 0, timedOutput: 0 };
 	/** Child session home, resolved once per session (mirrors gentle-pi). */
@@ -143,13 +163,13 @@ export default function meterExtension(pi: ExtensionAPI): void {
 	}
 
 	function ensureTick(): void {
-		if (timer || !ctx?.hasUI) return;
+		if (timer !== undefined || !ctx?.hasUI) return;
 		if (state.liveStartedAt === undefined && tails.size === 0) return;
-		timer = setInterval(() => {
+		timer = scheduler.start(() => {
 			const parentStreaming = state.liveStartedAt !== undefined;
 			const childStreaming = tails.size > 0;
 			if (!parentStreaming && !childStreaming) {
-				clearInterval(timer);
+				scheduler.stop(timer);
 				timer = undefined;
 				return;
 			}
@@ -167,25 +187,45 @@ export default function meterExtension(pi: ExtensionAPI): void {
 	}
 
 	function stopTick(): void {
-		if (!timer) return;
-		clearInterval(timer);
+		if (timer === undefined) return;
+		scheduler.stop(timer);
 		timer = undefined;
 	}
 
 	pi.on("session_start", async (_event, next) => {
 		ctx = next;
+		// A re-fired session_start (reload, resume in place) rebuilds the
+		// totals from the entries instead of stacking them onto the old fold.
+		resetState(state);
 		// A resumed or reloaded session must start from its full history, not
 		// from the moment this process came up.
+		let entries: readonly unknown[] | undefined;
 		try {
-			const entries = ctx.sessionManager.getEntries();
-			foldEntries(state, entries);
+			entries = ctx.sessionManager.getEntries();
+		} catch {
+			// Bootstrap is best-effort; live events still accrue.
+		}
+		if (entries !== undefined) {
+			// Every fold is independent: one malformed stream must not hide the
+			// totals the other persisted streams still carry.
+			try {
+				foldEntries(state, entries);
+			} catch {
+				// Parent totals stay as live events accrue.
+			}
 			// Restores the child snapshots persisted at settle time, so the
 			// subagent totals survive resume and reload, plus the cumulative
 			// avg timing so the session average also survives.
-			foldChildEntries(state, entries);
-			foldTimingEntries(state, entries);
-		} catch {
-			// Bootstrap is best-effort; live events still accrue.
+			try {
+				foldChildEntries(state, entries);
+			} catch {
+				// Child totals stay as bus events accrue.
+			}
+			try {
+				foldTimingEntries(state, entries);
+			} catch {
+				// Timing stays live-only.
+			}
 		}
 		persistedTiming = { generationMs: state.generationMs, timedOutput: state.timedOutput };
 		agentHome = resolveAgentHome();
@@ -227,7 +267,6 @@ export default function meterExtension(pi: ExtensionAPI): void {
 	pi.on("message_end", async (event) => {
 		const update = event as AssistantEvent;
 		if (update.message?.role === "assistant") {
-			stopTick();
 			endParentResponse(state, update.message.usage, Date.now());
 			// Cumulative snapshot per timed response: the last entry wins on fold.
 			if (appendEntry && persistTiming(state, appendEntry)) {
@@ -256,13 +295,20 @@ export default function meterExtension(pi: ExtensionAPI): void {
 	pi.events?.on?.(CHILD_STATUS_EVENT, (value: unknown) => {
 		const event = value as ChildStatusEvent | null;
 		if (!event || typeof event.taskId !== "string" || event.taskId.length === 0) return;
-		if (agentHome === undefined) return;
-		if (typeof event.status === "string" && CHILD_TERMINAL_STATUSES.has(event.status)) {
+		// A status-less notification carries no lifetime signal: leave the tail
+		// state exactly as it is instead of starting or ending one.
+		if (typeof event.status !== "string") return;
+		// Cleanup runs above the agent-home guard: any spelling outside the
+		// running set must stop the tail (and its tick), even if the home is not
+		// resolved yet. The running set is an allowlist, so unknown terminal
+		// spellings clean up by default instead of being silently ignored.
+		if (!CHILD_RUNNING_STATUSES.has(event.status)) {
 			// Settled children stop contributing a live rate; their decode timing
 			// folds into avg through the metrics path below.
 			if (tails.untrack(event.taskId)) paint(true);
 			return;
 		}
+		if (agentHome === undefined) return;
 		if (tails.track(event.taskId, () => readChildSessionPath(agentHome!, event.taskId!))) {
 			paint(true);
 			ensureTick();

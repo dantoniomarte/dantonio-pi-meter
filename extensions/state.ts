@@ -123,6 +123,22 @@ export function createState(): MeterState {
 	};
 }
 
+/** Reset every mutable aggregate so a re-fired session_start cannot stack totals. */
+export function resetState(state: MeterState): void {
+	state.parent = emptyUsage();
+	state.children.clear();
+	state.childrenMs.clear();
+	state.childrenTiming.clear();
+	state.subagentMs = 0;
+	state.childTimingMs = 0;
+	state.childTimedOutput = 0;
+	state.subagents = 0;
+	state.liveChars = 0;
+	state.liveStartedAt = undefined;
+	state.generationMs = 0;
+	state.timedOutput = 0;
+}
+
 export function noteDelta(state: MeterState, chars: number, now: number): void {
 	if (chars <= 0) return;
 	state.liveStartedAt ??= now;
