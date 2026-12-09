@@ -88,6 +88,32 @@ test("a partial line is held until its newline arrives", async () => {
 	}
 });
 
+test("a multi-byte character split across reads is not corrupted", async () => {
+	const { dir, path } = tempSession();
+	try {
+		const tails = new LiveChildTails();
+		tails.track("t1", async () => path);
+		const line = JSON.stringify({
+			type: "message",
+			message: { role: "assistant", content: [{ type: "text", text: "🙂 done" }], usage: { output: 100 }, durationMs: 2_000, stopReason: "stop" },
+		}) + "\n";
+		const bytes = Buffer.from(line, "utf8");
+		// Cut inside the 4-byte emoji: its first two bytes end the first chunk,
+		// so the tail holds undecoded bytes, never a half-decoded character.
+		const emojiStart = bytes.indexOf(Buffer.from("🙂", "utf8"));
+		assert.ok(emojiStart > 0);
+		const cut = emojiStart + 2;
+		appendFileSync(path, bytes.subarray(0, cut));
+		assert.equal(await tails.tick(), false); // incomplete line: held, not parsed
+		assert.equal(tails.rate(), undefined);
+		appendFileSync(path, bytes.subarray(cut));
+		assert.equal(await tails.tick(), true); // whole character arrives, line parses
+		assert.equal(tails.rate(), 50); // 100 tokens / 2 s, nothing silently dropped
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("a truncated file resets the tail instead of reading garbage", async () => {
 	const { dir, path } = tempSession();
 	try {

@@ -33,7 +33,7 @@ export function compact(value: number): string {
 	if (!Number.isFinite(value) || value <= 0) return "0";
 	if (value >= 1_000_000) return `${trim((value / 1_000_000).toFixed(1))}M`;
 	if (value >= 1_000) return `${trim((value / 1_000).toFixed(1))}k`;
-	return String(Math.round(value));
+	return String(Math.floor(value));
 }
 
 function trim(text: string): string {
@@ -43,7 +43,10 @@ function trim(text: string): string {
 export function formatRate(tokensPerSecond: number | undefined): string {
 	if (tokensPerSecond === undefined || !Number.isFinite(tokensPerSecond) || tokensPerSecond <= 0) return "–";
 	if (tokensPerSecond >= 100) return String(Math.round(tokensPerSecond));
-	return trim(tokensPerSecond.toFixed(1));
+	// A rate that rounds to zero is still a live rate: the dash is honest
+	// ("unmeasurably slow"), a printed "0" would be a fake number.
+	const shown = trim(tokensPerSecond.toFixed(1));
+	return shown === "0" ? "–" : shown;
 }
 
 export interface MeterView {

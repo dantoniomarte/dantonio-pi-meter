@@ -22,6 +22,10 @@ const zero: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 test("compact keeps the line short and stable", () => {
 	assert.equal(compact(0), "0");
 	assert.equal(compact(999), "999");
+	// The documented boundary: below 1,000 the plain integer is passed through
+	// untruncated, so a value just under the edge must not round up to "1000".
+	assert.equal(compact(999.6), "999");
+	assert.equal(compact(1_000), "1k");
 	assert.equal(compact(1_234), "1.2k");
 	assert.equal(compact(12_000), "12k");
 	assert.equal(compact(12_300_000), "12.3M");
@@ -62,6 +66,15 @@ test("idle line uses a dash instead of a fake zero rate", () => {
 	const line = renderLine({ totals: zero, subagents: 0 });
 	assert.match(line, /– tok\/s · avg –/);
 	assert.equal(line.includes("+"), false);
+});
+
+test("a live rate that rounds to zero renders the dash, never a fake 0", () => {
+	// A running child decoding below ~0.05 tok/s is measurable but does not
+	// round to a printable magnitude: the dash is honest, "0 tok/s" is a lie.
+	assert.equal(formatRate(0.04), "–");
+	assert.equal(formatRate(0.01), "–");
+	assert.equal(formatRate(0), "–");
+	assert.equal(formatRate(0.06), "0.1"); // above the display threshold: shown
 });
 
 test("parent usage and generation time produce the session average", () => {
@@ -343,6 +356,31 @@ test("wall time up to one day stays plausible, beyond it is dropped", () => {
 	assert.equal(applyChildSnapshot(state, { taskId: "t2", output: 600, wallMs: 86_400_001 }), true);
 	assert.equal(state.childrenMs.has("t2"), false);
 	assert.equal(state.subagentMs, 86_400_000);
+});
+
+// --- cumulative decode timing plausibility -------------------------------
+
+test("cumulative decode timing may exceed a day and still counts", () => {
+	const state = createState();
+	// 30 hours of summed per-message decode time: legitimate for a long child
+	// session, so it must not hit the one-day *wall-time* plausibility cap.
+	assert.equal(applyChildSnapshot(state, { taskId: "t1", output: 600, timingMs: 108_000_000, timedOutput: 500 }), true);
+	assert.equal(state.childTimingMs, 108_000_000);
+	assert.equal(state.childTimedOutput, 500);
+	// It participates in the combined average: 500 tokens over 30 h of decode.
+	assert.equal(rates(state, 0).average, 500 / 108_000);
+});
+
+test("degenerate persisted decode timing is still dropped", () => {
+	const state = createState();
+	assert.equal(applyChildSnapshot(state, { taskId: "t1", output: 600, timingMs: Number.NaN, timedOutput: 500 }), true);
+	assert.equal(state.childTimingMs, 0);
+	assert.equal(applyChildSnapshot(state, { taskId: "t2", output: 600, timingMs: -5, timedOutput: 500 }), true);
+	assert.equal(state.childTimingMs, 0);
+	// Past the one-year ceiling: garbage, not a session's decode time.
+	assert.equal(applyChildSnapshot(state, { taskId: "t3", output: 600, timingMs: 365 * 86_400_000 + 1, timedOutput: 500 }), true);
+	assert.equal(state.childTimingMs, 0);
+	assert.equal(state.childTimedOutput, 0);
 });
 
 // --- average timing persistence -------------------------------------------

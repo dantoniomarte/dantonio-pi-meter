@@ -19,6 +19,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { parseTimedLine } from "./child-live.ts";
 import type { ChildTiming } from "./state.ts";
 
 export type { ChildTiming };
@@ -31,24 +32,10 @@ export function parseTimedMessages(text: string): ChildTiming {
 	let generationMs = 0;
 	let timedOutput = 0;
 	for (const line of text.split("\n")) {
-		if (!line.trim()) continue;
-		let entry: unknown;
-		try {
-			entry = JSON.parse(line);
-		} catch {
-			continue;
-		}
-		if (!entry || typeof entry !== "object") continue;
-		const message = (entry as { message?: unknown }).message;
-		if (!message || typeof message !== "object") continue;
-		const candidate = message as { role?: unknown; usage?: { output?: unknown }; durationMs?: unknown };
-		if (candidate.role !== "assistant") continue;
-		const duration = candidate.durationMs;
-		if (typeof duration !== "number" || !Number.isFinite(duration) || duration < 0) continue;
-		const output = candidate.usage?.output;
-		if (typeof output !== "number" || !Number.isFinite(output) || output <= 0) continue;
-		generationMs += duration;
-		timedOutput += output;
+		const message = parseTimedLine(line);
+		if (!message) continue;
+		generationMs += message.durationMs;
+		timedOutput += message.output;
 	}
 	return { generationMs, timedOutput };
 }

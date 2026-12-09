@@ -63,6 +63,22 @@ function sanitizeWall(wallMs: number): number {
 	return Number.isFinite(wallMs) && wallMs > 0 && wallMs <= MAX_PLAUSIBLE_WALL_MS ? Math.round(wallMs) : 0;
 }
 
+/**
+ * Cumulative decode time is a sum over the child's whole session; it can
+ * legitimately exceed a day of wall time, so it gets its own, much wider bound
+ * instead of the wall-time one.
+ */
+const MAX_PLAUSIBLE_TIMING_MS = 365 * 86_400_000;
+
+/**
+ * Persisted decode timing is only kept when it is a finite, positive duration
+ * below a year. Garbage leaves the child untimed (tokens still count) rather
+ * than poisoning the session average.
+ */
+function sanitizeTiming(timingMs: number): number {
+	return Number.isFinite(timingMs) && timingMs > 0 && timingMs <= MAX_PLAUSIBLE_TIMING_MS ? Math.round(timingMs) : 0;
+}
+
 export interface MeterState {
 	parent: Usage;
 	/** One snapshot per settled subagent task, keyed by task id. */
@@ -315,10 +331,12 @@ export function applyChildSnapshot(state: MeterState, data: unknown): boolean {
 	const wallMs = typeof candidate.wallMs === "number" && Number.isFinite(candidate.wallMs)
 		? Math.max(0, Math.round(candidate.wallMs))
 		: 0;
-	// Persisted timing rides the same plausibility gate as wall time; a
-	// degenerate value leaves the child untimed instead of poisoning avg.
+	// Persisted timing is a SUM over the child's whole session, not a wall-time
+	// window, so it gets its own bound; a degenerate value leaves the child
+	// untimed instead of poisoning the session average.
 	let timing: ChildTiming | undefined;
-	const timingMs = typeof candidate.timingMs === "number" && Number.isFinite(candidate.timingMs) ? sanitizeWall(candidate.timingMs) : 0;
+	const rawTimingMs = typeof candidate.timingMs === "number" ? candidate.timingMs : 0;
+	const timingMs = sanitizeTiming(rawTimingMs);
 	const timedOutput = typeof candidate.timedOutput === "number" && Number.isFinite(candidate.timedOutput) ? Math.max(0, Math.round(candidate.timedOutput)) : 0;
 	if (timingMs > 0 && timedOutput > 0) timing = { generationMs: timingMs, timedOutput };
 	return setChild(state, candidate.taskId, usage, wallMs, timing);
