@@ -281,7 +281,7 @@ test("session_start restores every source when one fold throws", async () => {
 	const line = host.lastLine();
 	// Parent fold throws first; child and timing folds must still run.
 	assert.match(line, /out 600/, line);
-	assert.match(line, /\+1 sa @300/, line);
+	assert.match(line, /\+1 sa$/, line);
 	assert.match(line, /avg 50/, line);
 });
 
@@ -318,7 +318,7 @@ test("the first session_start restores the session exactly once", async () => {
 	const line = host.lastLine();
 	assert.match(line, /in 100/, line);
 	assert.match(line, /out 70/, line);
-	assert.match(line, /\+1 sa @20/, line);
+	assert.match(line, /\+1 sa$/, line);
 	assert.match(line, /avg 35/, line);
 });
 

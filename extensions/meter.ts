@@ -189,7 +189,7 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 		if (!ctx?.hasUI) return;
 		const now = Date.now();
 		const speed = rates(state, now);
-		const line = renderLine({ totals: totals(state), subagents: state.subagents, live: speed.live, average: speed.average, subagentRate: speed.subagent, childLive: tails.rate() });
+		const line = renderLine({ totals: totals(state), subagents: state.subagents, live: speed.live, average: speed.average, childLive: tails.rate() });
 		if (!force && line === currentLine) return;
 		currentLine = line;
 		requestRender?.();

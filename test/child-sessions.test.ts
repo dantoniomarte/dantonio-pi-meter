@@ -176,7 +176,8 @@ test("parent-only behavior is unchanged without child timing", () => {
 	assert.equal(rates(state, 0).average, 50);
 	noteChild(state, childUsageEvent("t1", { output: 40 }), 5_000, 2_000);
 	assert.equal(rates(state, 0).average, 50); // still parent-only
-	assert.equal(rates(state, 0).subagent, 40 / 3); // task throughput untouched
+	assert.equal(state.subagentMs, 3_000); // task wall time kept as a persisted aggregate
+	assert.equal(rates(state, 0).average, 50); // parent-only: no derived rate
 });
 
 // --- disk join: task record -> child session JSONL ---------------------------

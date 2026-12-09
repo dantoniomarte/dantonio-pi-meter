@@ -13,8 +13,8 @@
  * assistant message `durationMs`, joined through the task record's
  * `sessionPath`); children without readable timing contribute tokens but not
  * time. Subagent events also carry task wall time (launchedAt -> settledAt),
- * which feeds the +N sa @R task-throughput segment (tool time included), a
- * different unit from any decode rate.
+ * kept as a persisted aggregate for bookkeeping; the line renders only the
+ * settled-task count, never a task-throughput rate.
  *
  * Field semantics follow pi's canonical usage split (see /session-info):
  * `input` is the uncached portion, `cacheRead` the tokens served from cache,
@@ -434,15 +434,10 @@ export function foldTimingEntries(state: MeterState, entries: readonly unknown[]
 export interface Rates {
 	live?: number;
 	average?: number;
-	/** Aggregate settled-subagent task throughput (output tokens / wall seconds). */
-	subagent?: number;
 }
 
 /**
  * Live rate from streamed chars; session average from reported output / time.
- * `subagent` is the aggregate settled-task throughput: total child output over
- * total settled wall seconds. Task wall time includes queueing, thinking and
- * tool execution, so it reads lower than a decode rate by design.
  */
 export function rates(state: MeterState, now: number, charsPerToken = 4): Rates {
 	const liveMs = state.liveStartedAt === undefined ? 0 : Math.max(0, now - state.liveStartedAt);
@@ -453,10 +448,7 @@ export function rates(state: MeterState, now: number, charsPerToken = 4): Rates 
 	const generationMs = state.generationMs + state.childTimingMs;
 	const timedOutput = state.timedOutput + state.childTimedOutput;
 	const average = generationMs >= 250 && timedOutput > 0 ? timedOutput / (generationMs / 1000) : undefined;
-	let childOutput = 0;
-	for (const child of state.children.values()) childOutput += child.output;
-	const subagent = state.subagentMs >= 250 && childOutput > 0 ? childOutput / (state.subagentMs / 1000) : undefined;
-	return { live, average, subagent };
+	return { live, average };
 }
 
 export function totals(state: MeterState): Usage {
