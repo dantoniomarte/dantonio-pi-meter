@@ -24,6 +24,7 @@ import {
 	USAGE_SOURCE_SCHEMA,
 	type UsageSourceEvents,
 	bearerFetchSource,
+	safeLabel,
 } from "./usage-common.ts";
 import { translateOpencodeUsage } from "./usage-opencode.ts";
 import { translateOpenrouterUsage } from "./usage-openrouter.ts";
@@ -83,9 +84,15 @@ function isPrivateHost(url: string): boolean {
 	}
 }
 
-/** One warn per dropped row: a silently emptied panel is a config error nobody sees. */
+/**
+ * One warn per dropped row: a silently emptied panel is a config error nobody
+ * sees. The name comes from a settings file, so it only reaches the terminal
+ * as display text — safeLabel strips control characters (an ESC in a provider
+ * name must not become a console escape sequence).
+ */
 function warnDropped(provider: string, reason: string): void {
-	console.warn(`[dantonio-pi-meter] dropped usage provider "${provider}": ${reason}`);
+	const label = safeLabel(provider) ?? "(unnamed)";
+	console.warn(`[dantonio-pi-meter] dropped usage provider "${label}": ${reason}`);
 }
 
 /** Validate one settings row; a string answer is the reason the row is dropped. */

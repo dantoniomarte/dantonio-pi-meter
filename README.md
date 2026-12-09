@@ -62,7 +62,7 @@ number.
 
 ## Custom provider rows: what happens when one is dropped
 
-A `usageProviders` row that fails validation is dropped with a console warning naming the provider and the reason - the panel no longer silently loses it. Since 0.6.0 URLs are https-only; since 0.6.1 `allowInsecure: true` is honored only for loopback and RFC 1918 private hosts (a LAN gateway), never for a public host: plaintext http to a public host would send the provider's API key in cleartext. Migrate a pre-0.6.0 plaintext row to `https://`, or to `allowInsecure: true` when it really is a LAN gateway.
+A `usageProviders` row that fails validation is dropped with a console warning naming the provider and the reason - the panel no longer silently loses it. Since 0.6.0 URLs are https-only; since 0.6.1 `allowInsecure: true` is honored only for loopback and RFC 1918 private hosts (a LAN gateway), never for a public host: plaintext http to a public host would send the provider's API key in cleartext. Migrate a pre-0.6.0 plaintext row to `https://`, or to `allowInsecure: true` when it really is a LAN gateway. The provider name in that warning is display text, not terminal input: control characters are stripped before it reaches the console. Every custom row is then fetched under the same guard rails: a redirect is a hard error (a 3xx must never carry the API key to another host or down to plaintext http), the keyed response is never cached, each attempt is abandoned after ten seconds, and a body above 1 MiB is discarded unread so a hostile endpoint cannot buffer unbounded data - every one of those outcomes simply leaves the row without a meter.
 
 ## Subscription usage panel (alt+u)
 

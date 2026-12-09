@@ -5,11 +5,21 @@
  * the shell validates the shape, resolves the provider's own API key from
  * Pi's auth store, and renders the panel. Mappers are pure and defensive:
  * they answer undefined instead of throwing, and never invent meters for
- * data the provider did not report.
+ * data the provider did not report. The shared bearer fetch carries the
+ * transport guard rails: a redirect is a hard error (a 3xx must never replay
+ * the API key to another host or down to plaintext http), the keyed response
+ * is never cached, each attempt is capped at ten seconds, and a body above
+ * 1 MiB is discarded unread so a hostile endpoint cannot buffer unbounded data.
  */
 
 export const USAGE_SOURCE_EVENT = "gentle-pi:usage-source/v1";
 export const USAGE_SOURCE_SCHEMA = "gentle-pi.usage-source/v1";
+
+/** Bodies larger than this are hostile or broken, never a usage payload. */
+const BODY_CAP_BYTES = 1024 * 1024;
+
+/** One fixed budget per attempt: a hung endpoint must never stall the panel. */
+const REQUEST_TIMEOUT_MS = 10_000;
 
 export interface UsageWindowLike {
 	label: string;
@@ -77,9 +87,25 @@ export function isoToMs(value: unknown): number | null {
 }
 
 /**
+ * Node's shipping RequestInit typings omit the fetch-standard `cache` member
+ * even though the runtime honors it (undici's Request exposes it); declare it
+ * locally instead of asserting the whole init away.
+ */
+type HardenedRequestInit = RequestInit & { cache?: "no-store" };
+
+/**
  * One Bearer-authenticated GET against a provider's usage endpoint, run
- * through the shell-supplied fetch. A missing key, HTTP failure, network
- * error or untranslatable body all answer undefined — never throw.
+ * through the shell-supplied fetch. The init sets `redirect: "error"` so a
+ * 3xx cannot carry the Authorization header to another host or down to
+ * plaintext http, `cache: "no-store"` so the keyed response is never
+ * persisted, and a fresh `AbortSignal.timeout(10_000)` per call. That signal
+ * belongs to this init: a host wrapper that needs its own cancellation can
+ * merge it when it delegates (the wrapper decides how, never this module).
+ * The body is bounded twice — a declared content-length above 1 MiB answers
+ * undefined before any read, and the stream is read incrementally, abandoned
+ * once it crosses the cap, then parsed. A missing key, HTTP failure, network
+ * error, redirect, oversized body or untranslatable payload all answer
+ * undefined — never throw, and never log the key or the error body.
  */
 export function bearerFetchSource(
 	url: string,
@@ -88,11 +114,68 @@ export function bearerFetchSource(
 	return async (apiKey, fetchFn, now) => {
 		if (!apiKey) return undefined;
 		try {
-			const response = await fetchFn(url, { headers: { Authorization: `Bearer ${apiKey}` } });
+			const init: HardenedRequestInit = {
+				redirect: "error",
+				cache: "no-store",
+				headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+				signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			};
+			const response = await fetchFn(url, init);
 			if (!response.ok) return undefined;
-			return translate(await response.json(), now);
+			const declared = declaredLength(response);
+			if (declared !== undefined && declared > BODY_CAP_BYTES) return undefined;
+			const body = await readCappedBody(response, BODY_CAP_BYTES);
+			if (body === undefined) return undefined;
+			return translate(JSON.parse(body) as unknown, now);
 		} catch {
 			return undefined;
 		}
 	};
+}
+
+/** A numeric content-length in bytes, else undefined (absent or not a number). */
+function declaredLength(response: Response): number | undefined {
+	const raw = response.headers?.get?.("content-length");
+	if (typeof raw !== "string") return undefined;
+	const bytes = Number(raw);
+	return Number.isFinite(bytes) ? bytes : undefined;
+}
+
+/**
+ * The body as text, refusing anything above `cap` bytes. Streams are read
+ * incrementally and abandoned at the cap, so an oversized body is never
+ * buffered in full; a response without a stream body falls back to the whole
+ * buffer and applies the same cap before decoding.
+ */
+async function readCappedBody(response: Response, cap: number): Promise<string | undefined> {
+	const stream = response.body;
+	if (stream && typeof stream.getReader === "function") {
+		const reader = stream.getReader();
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				total += value.byteLength;
+				if (total > cap) {
+					await reader.cancel().catch(() => undefined);
+					return undefined;
+				}
+				chunks.push(value);
+			}
+		} finally {
+			reader.releaseLock();
+		}
+		const merged = new Uint8Array(total);
+		let offset = 0;
+		for (const chunk of chunks) {
+			merged.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return new TextDecoder().decode(merged);
+	}
+	const buffer = await response.arrayBuffer();
+	if (buffer.byteLength > cap) return undefined;
+	return new TextDecoder().decode(buffer);
 }

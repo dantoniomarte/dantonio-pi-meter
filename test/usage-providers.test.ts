@@ -3,6 +3,7 @@ import { mock, test } from "node:test";
 import {
 	USAGE_SOURCE_EVENT,
 	USAGE_SOURCE_SCHEMA,
+	bearerFetchSource,
 	safeLabel,
 } from "../extensions/usage-common.ts";
 import {
@@ -434,6 +435,119 @@ test("a source fetch translates a live provider response", async () => {
 	assert.equal(calledAuth, "Bearer sk-test");
 });
 
+// ---------------------------------------------------------------------------
+// bearer fetch hardening: no redirect replay, no cache, bounded time and body
+// ---------------------------------------------------------------------------
+
+const OPENCODE_OK = { usage: { rolling: { percent: 12 } } };
+
+function opencodeSource() {
+	return bearerFetchSource(
+		"https://api.example.com/v1/usage",
+		(payload, now) => translateOpencodeUsage(payload, now),
+	);
+}
+
+test("a source fetch sends a hardened init: no redirect, no cache, JSON accept, timeout signal", async () => {
+	let seen: (RequestInit & { cache?: string }) | undefined;
+	const fetchFn = ((_url: unknown, init?: RequestInit) => {
+		seen = init as RequestInit & { cache?: string };
+		return Promise.resolve(new Response(JSON.stringify(OPENCODE_OK), { status: 200 }));
+	}) as typeof fetch;
+
+	const usage = await opencodeSource()("sk-test", fetchFn, NOW);
+	assert.ok(usage, "the well-formed response still translates");
+	assert.ok(seen, "the init reached the host fetch wrapper");
+	assert.equal(seen.redirect, "error", "a 3xx must never replay the API key to another origin");
+	assert.equal(seen.cache, "no-store", "the keyed response is never cached");
+	const headers = new Headers(seen.headers);
+	assert.equal(headers.get("authorization"), "Bearer sk-test");
+	assert.equal(headers.get("accept"), "application/json");
+	assert.ok(seen.signal instanceof AbortSignal, "each attempt carries an abort signal for the timeout");
+});
+
+test("a redirect the fetch layer refuses answers undefined", async () => {
+	const fetchFn = (() => Promise.reject(new TypeError("unexpected redirect to http://evil.example/"))) as typeof fetch;
+	assert.equal(await opencodeSource()("sk-test", fetchFn, NOW), undefined);
+});
+
+test("a 3xx response is never treated as success", async () => {
+	const fetchFn = (() => Promise.resolve(new Response("", { status: 302, headers: { location: "http://evil.example/" } }))) as typeof fetch;
+	assert.equal(await opencodeSource()("sk-test", fetchFn, NOW), undefined);
+});
+
+test("an oversized content-length answers undefined without reading the body", async () => {
+	let read = false;
+	const response = {
+		ok: true,
+		status: 200,
+		headers: new Headers({ "content-length": String(1024 * 1024 + 1) }),
+		json: () => {
+			read = true;
+			return Promise.resolve(OPENCODE_OK);
+		},
+		text: () => {
+			read = true;
+			return Promise.resolve("{}");
+		},
+		arrayBuffer: () => {
+			read = true;
+			return Promise.resolve(new ArrayBuffer(0));
+		},
+	};
+	const result = await opencodeSource()("sk-test", (() => Promise.resolve(response)) as unknown as typeof fetch, NOW);
+	assert.equal(result, undefined);
+	assert.equal(read, false, "the body was never read");
+});
+
+test("a streamed body above the cap answers undefined and stops reading early", async () => {
+	let pulled = 0;
+	const chunk = new Uint8Array(64 * 1024).fill(0x20);
+	const stream = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			pulled += 1;
+			if (pulled > 64) {
+				controller.close();
+				return;
+			}
+			controller.enqueue(chunk);
+		},
+	});
+	const fetchFn = (() => Promise.resolve(new Response(stream, { status: 200 }))) as typeof fetch;
+	assert.equal(await opencodeSource()("sk-test", fetchFn, NOW), undefined);
+	assert.ok(pulled >= 1 && pulled <= 20, `stopped near the 1 MiB cap after ${pulled} chunks`);
+});
+
+test("a body at the cap is still parsed", async () => {
+	// 1 MiB exactly is inside the contract; the JSON payload is padded with
+	// trailing whitespace so the byte cap is the only thing under test.
+	const json = JSON.stringify(OPENCODE_OK);
+	const body = json + " ".repeat(1024 * 1024 - json.length);
+	assert.equal(body.length, 1024 * 1024);
+	const response = new Response(body, { status: 200 });
+	const usage = await opencodeSource()("sk-test", (() => Promise.resolve(response)) as typeof fetch, NOW);
+	assert.ok(usage, "a payload at the cap still translates");
+});
+
+test("a hostile error body and the API key never reach the console", async () => {
+	const logged: string[] = [];
+	for (const method of ["log", "warn", "error"] as const) {
+		mock.method(console, method, (...args: unknown[]) => {
+			logged.push(args.map((a) => String(a)).join(" "));
+		});
+	}
+	try {
+		const leaked = "sk-secret-123";
+		const okFetch = (() => Promise.resolve(new Response(JSON.stringify({ error: leaked, key: leaked }), { status: 500 }))) as typeof fetch;
+		assert.equal(await opencodeSource()(leaked, okFetch, NOW), undefined);
+		const badJson = (() => Promise.resolve(new Response(`{"error":"${leaked}"`, { status: 200 }))) as typeof fetch;
+		assert.equal(await opencodeSource()(leaked, badJson, NOW), undefined);
+		assert.deepEqual(logged, [], "no diagnostic carries the key or the error body");
+	} finally {
+		mock.restoreAll();
+	}
+});
+
 // --- advisory follow-ups: surfaced diagnostics, private-host scope, code-point truncation ---
 
 test("a dropped row warns with its provider name and the reason", () => {
@@ -451,6 +565,26 @@ test("a dropped row warns with its provider name and the reason", () => {
 		assert.ok(messages[0].includes("http"), messages[0]);
 		assert.ok(messages[1].includes("bad-style"), messages[1]);
 		assert.ok(messages[1].includes("style"), messages[1]);
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("a dropped row never injects control characters into the console", () => {
+	const warn = mock.method(console, "warn");
+	try {
+		customUsageProviders({
+			usageProviders: [
+				{ provider: "\u001b[2Jevil", url: "http://example.com/x", style: "openrouter" },
+				{ provider: "\u001b[2Jevil", url: "http://example.com/y", style: "openrouter" },
+			],
+		});
+		const messages = warn.mock.calls.map((c) => String(c.arguments[0]));
+		assert.equal(messages.length, 2, "every dropped row still warns");
+		for (const message of messages) {
+			assert.ok(!/\p{Cc}/u.test(message), `no control characters reach the console: ${JSON.stringify(message)}`);
+			assert.ok(message.includes("[2Jevil"), `the readable text survives: ${JSON.stringify(message)}`);
+		}
 	} finally {
 		warn.mock.restore();
 	}
