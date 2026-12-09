@@ -33,13 +33,20 @@
     ]
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test test/*.test.ts"
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && node --experimental-strip-types --test test/*.test.ts"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@earendil-works/pi-tui": "^1.8.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@earendil-works/pi-tui": "^1.8.0",
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
   }
 }

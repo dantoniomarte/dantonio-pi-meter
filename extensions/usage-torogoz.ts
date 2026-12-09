@@ -13,6 +13,7 @@ import {
 	type UsageSourceEvents,
 	type UsageSourceFetch,
 	type UsageWindowLike,
+	type ProviderUsageLike,
 	bearerFetchSource,
 	finiteNumber,
 } from "./usage-common.ts";

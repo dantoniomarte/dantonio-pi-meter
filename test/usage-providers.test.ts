@@ -274,7 +274,7 @@ test("a source fetch translates a live provider response", async () => {
 	registerOpencodeUsageSource({
 		emit: (_event, payload) => emitted.push(payload as { provider: string; fetch: (apiKey: string | undefined, fetchFn: typeof fetch, now: number) => Promise<unknown> }),
 	});
-	const usage = await emitted[0].fetch("sk-test", fetchFn, NOW);
+	const usage = (await emitted[0].fetch("sk-test", fetchFn, NOW)) as { provider: string } | undefined;
 	assert.ok(usage);
 	assert.equal(usage.provider, "opencode");
 	assert.equal(calledUrl, OPENCODE_USAGE_URL);
