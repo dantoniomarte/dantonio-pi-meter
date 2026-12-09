@@ -71,7 +71,7 @@ Commit: c9eb8d2
 T8 (S2/#9 + #8-R3/R4): docs & packaging — engines >=22.13, peerDeps ^1.8.0 with
 README tested-combination note, CHANGELOG.md (reconstructed from git log) +
 files + README link, env-veto paragraph marked host-side, version anchors,
-version bump 0.5.1 -> 0.6.0 (behavior change: @R removed). Commit: (this slice)
+version bump 0.5.1 -> 0.6.0 (behavior change: @R removed). Commit: 906d32d
 
 T9 (S1, S4): final verification — full suite + typecheck + syntax gate green;
 each issue's acceptance criteria re-graded; plain-language answers for the four
