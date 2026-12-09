@@ -10,10 +10,14 @@
 // recorded in odd/tasks/audit-fixes.md are the regressions it locks down.
 
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import meterExtension from "../extensions/meter.ts";
-import { AVG_TIMING_TYPE, CHILD_SNAPSHOT_TYPE } from "../extensions/state.ts";
+import { AVG_TIMING_TYPE, CHILD_SNAPSHOT_TYPE, createState, foldChildEntries, totals } from "../extensions/state.ts";
+import { USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA } from "../extensions/usage-common.ts";
 
 const STATUS_EVENT = "gentle-pi:notification:source";
 const METRICS_EVENT = "gentle:runtime-metrics:child/v1";
@@ -61,6 +65,8 @@ interface Host {
 	bus: Map<string, (value: unknown) => void>;
 	lines: string[];
 	appended: Array<{ customType: string; data: unknown }>;
+	/** Everything the extension emitted on pi.events (its usage sources). */
+	emitted: Array<{ event: string; payload: unknown }>;
 	/** setWidget calls that installed content (a removal passes undefined). */
 	setWidgetCalls(): number;
 	/** setWidget(WIDGET_KEY, undefined) removals. */
@@ -74,6 +80,10 @@ interface Host {
 	messageEnd(event: unknown): Promise<void>;
 	shutdown(): Promise<void>;
 	status(taskId: string, status?: string): void;
+	/** Drive one child metrics event through the bus and await its settle path. */
+	childMetrics(event: unknown): Promise<void>;
+	/** Invoke the revocation listener with one task id, as the shell does. */
+	revoke(taskId: unknown): void;
 	lastLine(): string;
 }
 
@@ -83,12 +93,21 @@ interface Host {
 // fake mirrors that: the factory runs at registration, and a render request
 // snapshots the stored component, so `lines` records exactly what the terminal
 // would have painted — and a re-registration, not a paint, grows the count.
-function createHost(): Host {
+interface HostOptions {
+	/**
+	 * The host's answer to getSettings(). A throwing function simulates an
+	 * unreadable settings file, which the meter must absorb without a crash.
+	 */
+	settings?: () => unknown;
+}
+
+function createHost(options: HostOptions = {}): Host {
 	let entries: unknown[] = [];
 	const lines: string[] = [];
 	const handlers = new Map<string, Handler>();
 	const bus = new Map<string, (value: unknown) => void>();
 	const appended: Array<{ customType: string; data: unknown }> = [];
+	const emitted: Array<{ event: string; payload: unknown }> = [];
 	const widgets = new Map<string, { render(width: number): string[] }>();
 	const calls = { setWidget: 0, removals: 0, renders: 0 };
 	const theme = { fg: (_color: string, text: string): string => text };
@@ -145,13 +164,15 @@ function createHost(): Host {
 			on(event: string, handler: (value: unknown) => void): void {
 				bus.set(event, handler);
 			},
-			emit(): void {},
+			emit(event: string, payload: unknown): void {
+				emitted.push({ event, payload });
+			},
 		},
 		appendEntry(customType: string, data?: unknown): void {
 			appended.push({ customType, data });
 		},
-		getSettings(): Record<string, unknown> {
-			return {};
+		getSettings(): unknown {
+			return (options.settings ?? (() => ({})))();
 		},
 	} as unknown as ExtensionAPI;
 
@@ -201,6 +222,20 @@ function createHost(): Host {
 		listener({ taskId, status: statusValue });
 	}
 
+	async function childMetrics(event: unknown): Promise<void> {
+		const listener = bus.get(METRICS_EVENT);
+		assert.ok(listener, "the child metrics topic must be subscribed");
+		// The real handler is async: awaiting it runs the settle path (disk join
+		// included) before the test inspects what it persisted.
+		await (listener as unknown as (value: unknown) => Promise<void>)(event);
+	}
+
+	function revoke(taskId: unknown): void {
+		const listener = bus.get(REVOKED_EVENT);
+		assert.ok(listener, "the revocation topic must be subscribed");
+		listener(taskId);
+	}
+
 	return {
 		get ctx() {
 			return ctx;
@@ -210,6 +245,7 @@ function createHost(): Host {
 		bus,
 		lines,
 		appended,
+		emitted,
 		setWidgetCalls: () => calls.setWidget,
 		widgetRemovals: () => calls.removals,
 		renders: () => calls.renders,
@@ -219,6 +255,8 @@ function createHost(): Host {
 		messageEnd,
 		shutdown,
 		status,
+		childMetrics,
+		revoke,
 		lastLine: () => lines.at(-1) ?? "",
 	};
 }
@@ -456,4 +494,210 @@ test("a child metrics event without a task id settles without a retry wait", { t
 	// 9 x 150 ms on an impossible id, so the 1 s test timeout was the RED.
 	await (listener as unknown as (value: unknown) => Promise<void>)({ responses: [] });
 	assert.equal(host.lines.length, before, "a task-less event folds nothing and repaints nothing");
+});
+
+// --- 9. settled child persistence (Gitea issue #14 R1) ----------------------
+//
+// The extension appends one CHILD_SNAPSHOT_TYPE custom entry per settled child
+// and restores it on session_start, so a resumed session keeps the subagent
+// totals; a revoked task appends a tombstone that drops it from that history.
+// Both payloads went unexercised. These are pinning tests: the wiring already
+// exists, so each passes immediately and its mutation is named beside it.
+
+type ChildUsageFields = Partial<Record<"input" | "output" | "cacheRead" | "cacheWrite", number>>;
+
+/** One gentle-pi child metrics event: a reported token count per used field. */
+function childUsageEvent(taskId: string, usage: ChildUsageFields, launchedAt: number): unknown {
+	const tokens: Record<string, unknown> = {};
+	for (const field of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+		const value = usage[field];
+		tokens[field] = value === undefined ? { state: "unavailable" } : { state: "reported", value };
+	}
+	return { taskId, launchedAt, responses: [{ tokens }] };
+}
+
+/** The custom session entry the host would store for one appended payload. */
+function sessionEntry(entry: { customType: string; data: unknown }): unknown {
+	return { type: "custom", customType: entry.customType, data: entry.data };
+}
+
+/** One timed assistant line, the shape Pi appends to a child's session JSONL. */
+function timedAssistantLine(output: number, durationMs: number): string {
+	return JSON.stringify({ type: "message", message: { role: "assistant", content: [], usage: { output }, durationMs } });
+}
+
+/**
+ * Write the task record and the timed child session the settle path joins, so
+ * its first read already answers: the test measures persistence, not the
+ * bounded retry.
+ */
+function writeChildSession(agentHome: string, taskId: string): void {
+	const sessions = join(agentHome, "gentle-agents", "sessions");
+	mkdirSync(sessions, { recursive: true });
+	const sessionFile = join(sessions, `${taskId}.jsonl`);
+	writeFileSync(sessionFile, timedAssistantLine(40, 2_000));
+	const tasks = join(agentHome, "gentle-agents", "tasks");
+	mkdirSync(tasks, { recursive: true });
+	writeFileSync(join(tasks, `${taskId}.json`), JSON.stringify({ task: { id: taskId, sessionPath: sessionFile } }));
+}
+
+/**
+ * Run one test against a scratch agent home (mktemp -d, outside the repo). The
+ * meter resolves GENTLE_PI_AGENT_HOME at session_start, so the child-timing
+ * join reads the fixture instead of the developer's real agent home.
+ */
+async function withAgentHome(run: (agentHome: string) => Promise<void>): Promise<void> {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	const original = process.env.GENTLE_PI_AGENT_HOME;
+	try {
+		const agentHome = join(dir, "agent");
+		process.env.GENTLE_PI_AGENT_HOME = agentHome;
+		await run(agentHome);
+	} finally {
+		if (original === undefined) delete process.env.GENTLE_PI_AGENT_HOME;
+		else process.env.GENTLE_PI_AGENT_HOME = original;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test("a settled child persists one snapshot that restores its tokens", async () => {
+	// Pinning test, passes immediately. Mutation it catches: deleting the
+	// `persistChild(...)` call in the CHILD_METRICS handler leaves host.appended
+	// empty here, and settling on Date.now() instead of performance.now() makes
+	// the persisted wallMs implausible.
+	await withAgentHome(async (agentHome) => {
+		writeChildSession(agentHome, "task-a");
+		const host = createHost();
+		await host.sessionStart();
+		await host.childMetrics(childUsageEvent("task-a", { input: 120, output: 40, cacheRead: 8, cacheWrite: 3 }, performance.now() - 2_000));
+
+		const snapshots = host.appended.filter((entry) => entry.customType === CHILD_SNAPSHOT_TYPE);
+		assert.equal(snapshots.length, 1, "a settle appends exactly one child snapshot");
+		const data = snapshots[0].data as Record<string, unknown>;
+		assert.equal(data.taskId, "task-a", "the snapshot is keyed by the task it settles");
+		assert.equal(data.input, 120);
+		assert.equal(data.output, 40);
+		assert.equal(data.cacheRead, 8);
+		assert.equal(data.cacheWrite, 3);
+		// launchedAt rides gentle-pi's performance.now() clock: a window measured
+		// against Date.now() would be ~1.795e12 ms, so the persisted wall time is
+		// the observable form of the shared-clock contract.
+		assert.equal(typeof data.wallMs, "number");
+		const wallMs = data.wallMs as number;
+		assert.ok(wallMs >= 2_000 && wallMs < 60_000, `implausible wall window: ${wallMs}`);
+		assert.equal(data.timingMs, 2_000, "the settle-time disk join persists the decode timing");
+		assert.equal(data.timedOutput, 40);
+
+		// Fold the exact entry the extension appended back into a fresh state:
+		// that is what session_start does on resume, so the restored totals are
+		// the contract, not the live map's contents.
+		const restored = createState();
+		assert.equal(foldChildEntries(restored, snapshots.map(sessionEntry)), 1);
+		assert.deepEqual(totals(restored), { input: 120, output: 40, cacheRead: 8, cacheWrite: 3 });
+		assert.equal(restored.subagents, 1, "the restored snapshot counts as one subagent");
+	});
+});
+
+test("a revoked child persists a tombstone that drops it on the next fold", async () => {
+	// Pinning test, passes immediately. Mutation it catches: dropping the
+	// CHILD_SNAPSHOT_TYPE appendEntry leaves one entry instead of the tombstone,
+	// and skipping dropChild leaves `+1 sa` on the line and a restored child.
+	await withAgentHome(async (agentHome) => {
+		writeChildSession(agentHome, "task-b");
+		const host = createHost();
+		await host.sessionStart();
+		await host.childMetrics(childUsageEvent("task-b", { input: 120, output: 40 }, performance.now() - 2_000));
+		assert.match(host.lastLine(), /\+1 sa/, "the settled child counts on the live line");
+
+		host.revoke("task-b");
+		const entries = host.appended.filter((entry) => entry.customType === CHILD_SNAPSHOT_TYPE);
+		assert.equal(entries.length, 2, "settle and revocation append one snapshot each");
+		assert.deepEqual(entries[1].data, { taskId: "task-b", revoked: true }, "the tombstone names only the task it drops");
+		assert.doesNotMatch(host.lastLine(), /\+1 sa/, "revocation drops the child from the live line");
+
+		// Both entries replay through the resume fold: the later tombstone wins,
+		// so the revoked task never comes back with the session history.
+		const restored = createState();
+		assert.equal(foldChildEntries(restored, entries.map(sessionEntry)), 2, "snapshot and tombstone both fold");
+		assert.equal(restored.subagents, 0, "the revoked child is dropped on restore");
+		assert.deepEqual(totals(restored), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+	});
+});
+
+// --- 10. settings -> usage source wiring (Gitea issue #14 R2) ---------------
+//
+// session_start re-registers the built-in usage sources and then adds the
+// custom ones declared under the extension's settings key. Nothing exercised
+// that bridge, so a settings shape change could silently stop the panel.
+
+/** The usage-source payloads the extension emitted to the shell's event. */
+function usageSourcePayloads(host: Host): Array<Record<string, unknown>> {
+	return host.emitted
+		.filter((entry) => entry.event === USAGE_SOURCE_EVENT)
+		.map((entry) => entry.payload as Record<string, unknown>);
+}
+
+test("settings under the extension key register a custom usage source", async () => {
+	// Pinning test, passes immediately. Mutation it catches: dropping the
+	// registerCustomUsageSources call leaves no "myrouter" source at all, and
+	// ignoring entry.url would make the emitted source fetch a built-in url.
+	const host = createHost({
+		settings: () => ({
+			"dantonio-pi-meter": {
+				usageProviders: [
+					{ provider: "myrouter", url: "https://gw.example.org/v1/usage?days=7", style: "usage_summary" },
+				],
+			},
+		}),
+	});
+	await host.sessionStart();
+	const sources = usageSourcePayloads(host);
+	const custom = sources.filter((payload) => payload.provider === "myrouter");
+	assert.equal(custom.length, 1, "the configured row registers exactly one source");
+	assert.equal(custom[0].schema, USAGE_SOURCE_SCHEMA);
+	assert.equal(typeof custom[0].fetch, "function", "the source carries its own bearer fetch");
+	assert.deepEqual(
+		sources.map((payload) => payload.provider).sort(),
+		["myrouter", "opencode", "openrouter", "torogoz"],
+		"custom sources ride on top of the built-in registry",
+	);
+
+	// The wiring contract is that the emitted source fetches the url the user
+	// configured through the mapper its style names, not a built-in default.
+	const requested: string[] = [];
+	const fakeFetch = (async (url: string | URL | Request) => {
+		requested.push(String(url));
+		return new Response(
+			JSON.stringify({ object: "usage_summary", window_days: 7, totals: { prompt_tokens: 10, completion_tokens: 5, requests: 2 }, quotas: [] }),
+			{ status: 200 },
+		);
+	}) as unknown as typeof fetch;
+	const fetchSource = custom[0].fetch as (
+		apiKey: string | undefined,
+		fetchFn: typeof fetch,
+		now: number,
+	) => Promise<unknown>;
+	assert.notEqual(await fetchSource("sk-test", fakeFetch, Date.now()), undefined, "the configured style maps the payload");
+	assert.deepEqual(requested, ["https://gw.example.org/v1/usage?days=7"]);
+});
+
+test("an unreadable settings file registers no custom source and never crashes", async () => {
+	// Pinning test, passes immediately. Mutation it catches: removing the
+	// try/catch around the settings read rejects session_start, and a fallback
+	// that registers cached custom rows leaves a non-built-in provider.
+	//
+	// The built-in registry may (and today does) register before the settings
+	// read; the contract is that a failed read never yields a settings-derived
+	// source and never takes the session down.
+	const builtins = new Set(["torogoz", "opencode", "openrouter"]);
+	const host = createHost({
+		settings: () => {
+			throw new Error("settings unavailable");
+		},
+	});
+	await host.sessionStart();
+	const providers = usageSourcePayloads(host).map((payload) => payload.provider);
+	assert.deepEqual(providers.filter((provider) => !builtins.has(provider as string)), [], "no settings-derived usage source");
+	assert.equal(host.setWidgetCalls(), 1, "the session still installs its widget");
+	assert.notEqual(host.lastLine(), "", "the meter still paints after the settings failure");
 });
