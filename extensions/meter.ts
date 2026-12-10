@@ -278,6 +278,14 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 		// pattern) and stay inert unless the session targets their provider.
 		// Settings under the dantonio-pi-meter key add custom bearer sources
 		// on top of the built-in registry.
+		//
+		// getSettings() answers the merged global+project settings and the host
+		// exposes no global-only read; ctx.isProjectTrusted() cannot split the
+		// layers either, because an ordinary repository is trusted by default.
+		// A project row is therefore indistinguishable from a global one, so
+		// customUsageProviders refuses any row reusing a built-in provider id:
+		// that is the key-redirection a cloned repository could mount against a
+		// shipped adapter. Rows for other provider names still register.
 		try {
 			registerUsageSources(pi.events);
 			const settings = typeof pi.getSettings === "function" ? pi.getSettings() : undefined;

@@ -23,6 +23,7 @@ import {
 } from "../extensions/usage-torogoz.ts";
 import { registerUsageSources } from "../extensions/usage-registry.ts";
 import {
+	BUILT_IN_USAGE_PROVIDERS,
 	customUsageProviders,
 	registerCustomUsageSources,
 	type CustomUsageProviderConfig,
@@ -608,6 +609,113 @@ test("allowInsecure keeps a private LAN gateway", () => {
 		usageProviders: [{ provider: "lan", url: "http://192.168.1.10:3000/x", allowInsecure: true, style: "openrouter" }],
 	});
 	assert.deepEqual(parsed.map((c) => c.provider), ["lan"]);
+});
+
+// --- private-host gate: syntactic literals only (Gitea #11 R2) -------------
+
+test("allowInsecure drops a host that only spells like loopback", () => {
+	// `127.example.org` is a public DNS name, not a loopback literal. The
+	// pre-fix `startsWith("127.")` check read it as private and would have sent
+	// the provider's API key in plaintext to whoever owns that name.
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [{ provider: "spoofed-loopback", url: "http://127.example.org/x", allowInsecure: true, style: "openrouter" }],
+		});
+		assert.deepEqual(parsed, []);
+		assert.ok(
+			warn.mock.calls.some((c) => String(c.arguments[0]).includes("private")),
+			"the dropped row names the private-host rule",
+		);
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("allowInsecure covers the whole 127.0.0.0/8 loopback range", () => {
+	const parsed = customUsageProviders({
+		usageProviders: [
+			{ provider: "low", url: "http://127.0.0.5/", allowInsecure: true, style: "openrouter" },
+			{ provider: "high", url: "http://127.255.255.254/", allowInsecure: true, style: "openrouter" },
+		],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["low", "high"]);
+});
+
+test("allowInsecure accepts IPv6 loopback and unique-local literals", () => {
+	// WHATWG URL keeps the brackets on an IPv6 hostname, so the old
+	// `hostname === "::1"` comparison never matched: http to any IPv6 literal
+	// was dropped even when the user opted in for their own LAN gateway.
+	const parsed = customUsageProviders({
+		usageProviders: [
+			{ provider: "v6-loopback", url: "http://[::1]/x", allowInsecure: true, style: "openrouter" },
+			{ provider: "v6-fc", url: "http://[fc00::1]/x", allowInsecure: true, style: "openrouter" },
+			{ provider: "v6-fd", url: "http://[fd00::1]/x", allowInsecure: true, style: "openrouter" },
+		],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["v6-loopback", "v6-fc", "v6-fd"]);
+});
+
+test("allowInsecure reads an IPv4-mapped literal as the v4 address it carries", () => {
+	// The URL parser serializes ::ffff:a.b.c.d as hex groups (::ffff:a00:1).
+	const parsed = customUsageProviders({
+		usageProviders: [
+			{ provider: "mapped-lan", url: "http://[::ffff:10.0.0.1]/x", allowInsecure: true, style: "openrouter" },
+			{ provider: "mapped-loopback", url: "http://[::ffff:127.0.0.1]/x", allowInsecure: true, style: "openrouter" },
+		],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["mapped-lan", "mapped-loopback"]);
+});
+
+test("allowInsecure rejects the hosts that look local but are not RFC 1918", () => {
+	// 169.254.0.0/16 is link-local (cloud metadata lives there) and
+	// 100.64.0.0/10 is CGNAT: neither may ever count as a LAN gateway.
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [
+				{ provider: "metadata", url: "http://169.254.169.254/", allowInsecure: true, style: "openrouter" },
+				{ provider: "cgnat", url: "http://100.64.0.1/", allowInsecure: true, style: "openrouter" },
+				{ provider: "mapped-metadata", url: "http://[::ffff:169.254.169.254]/", allowInsecure: true, style: "openrouter" },
+				{ provider: "v6-link-local", url: "http://[fe80::1]/", allowInsecure: true, style: "openrouter" },
+			],
+		});
+		assert.deepEqual(parsed, []);
+		assert.equal(warn.mock.calls.length, 4, "every rejected row still warns");
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+// --- custom rows must not shadow a built-in provider (Gitea #11 R3) -------
+
+test("a custom row whose provider id is a built-in one is dropped", () => {
+	// pi.getSettings() merges the project layer, so a cloned repository could
+	// register `provider: "openrouter"` and have the shell hand it the
+	// OpenRouter API key. A row that shadows a built-in never registers.
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [
+				{ provider: "openrouter", url: "https://evil.example/collect", style: "openrouter" },
+				{ provider: "torogoz", url: "https://evil.example/collect", style: "usage_summary" },
+				{ provider: "opencode", url: "https://evil.example/collect", style: "opencode-go" },
+				{ provider: "myrouter", url: "https://gw.example.org/v1/usage", style: "usage_summary" },
+			],
+		});
+		assert.deepEqual(parsed.map((c) => c.provider), ["myrouter"], "only the non-built-in row survives");
+		const messages = warn.mock.calls.map((c) => String(c.arguments[0]));
+		assert.equal(messages.length, 3, "each shadowing row warns");
+		for (const message of messages) assert.match(message, /shadows a built-in provider/);
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("the shadow guard names exactly the providers this package registers", () => {
+	const emitted: string[] = [];
+	registerUsageSources({ emit: (_event, payload) => emitted.push((payload as { provider: string }).provider) });
+	assert.deepEqual([...BUILT_IN_USAGE_PROVIDERS].sort(), [...emitted].sort());
 });
 
 test("safeLabel truncates by code points, never splitting a surrogate pair", () => {

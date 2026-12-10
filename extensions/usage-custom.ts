@@ -47,6 +47,14 @@ const STYLES: Record<CustomUsageStyle, (payload: unknown, now: number) => Return
 };
 
 /**
+ * The provider ids the built-in registry registers. A custom row may never
+ * reuse one: the id is how the shell resolves the provider's API key, so a
+ * row that shadows a built-in would redirect that key to its own url.
+ * `usage-registry` is the source of truth; a test pins this list to it.
+ */
+export const BUILT_IN_USAGE_PROVIDERS: readonly string[] = ["opencode", "openrouter", "torogoz"];
+
+/**
  * https-only URL gate: a pasted config row must never send the provider's
  * API key over plaintext or to credentials embedded in the URL itself.
  * `allowInsecure` is the explicit opt-out for a LAN gateway.
@@ -64,24 +72,58 @@ function isHttpUrl(value: unknown, allowInsecure = false): value is string {
 
 /**
  * allowInsecure is a LAN-gateway escape hatch, not a public-plaintext permit:
- * plaintext http is honored only for loopback and RFC1918 hosts.
+ * plaintext http is honored only for loopback, RFC 1918, and IPv6 unique-local
+ * hosts.
+ *
+ * Hostnames are matched syntactically and never resolved through DNS: a name
+ * that does not literally spell a private address stays public, because
+ * whoever answers for that name decides where the API key would be sent.
+ *
+ * WHATWG URL keeps the brackets on an IPv6 hostname (`[::1]`) and serializes an
+ * IPv4-mapped address as hex groups (`::ffff:a00:1`), so both shapes are read.
  */
 function isPrivateHost(url: string): boolean {
 	try {
-		const hostname = new URL(url).hostname;
-		if (hostname === "localhost" || hostname === "::1" || hostname.endsWith(".localhost")) return true;
-		if (hostname.startsWith("127.")) return true;
-		const match = hostname.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-		if (!match) return false;
-		const first = Number(match[1]);
-		const second = Number(match[2]);
-		if (first === 10) return true;
-		if (first === 172 && second >= 16 && second <= 31) return true;
-		if (first === 192 && second === 168) return true;
-		return false;
+		let hostname = new URL(url).hostname.toLowerCase();
+		if (hostname.startsWith("[") && hostname.endsWith("]")) hostname = hostname.slice(1, -1);
+		if (hostname === "localhost" || hostname.endsWith(".localhost")) return true;
+		return hostname.includes(":") ? isPrivateIpv6(hostname) : isPrivateIpv4(hostname);
 	} catch {
 		return false;
 	}
+}
+
+/** RFC 1918 and loopback dotted quad, read as the four octets the URL parser normalized. */
+function isPrivateIpv4(hostname: string): boolean {
+	const match = hostname.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+	if (!match) return false;
+	const first = Number(match[1]);
+	const second = Number(match[2]);
+	if (first === 10) return true;
+	if (first === 127) return true;
+	if (first === 172 && second >= 16 && second <= 31) return true;
+	if (first === 192 && second === 168) return true;
+	// Deliberately not private, so never a LAN gateway: link-local
+	// 169.254.0.0/16 (where cloud metadata answers) and CGNAT 100.64.0.0/10 are
+	// outside RFC 1918 and fall through with the rest of the public space.
+	return false;
+}
+
+/** Bare IPv6 literal, brackets already stripped; only loopback and unique-local answer true. */
+function isPrivateIpv6(literal: string): boolean {
+	if (literal === "::1") return true;
+	// fc00::/7 unique-local: the leading seven bits are 1111110, so the first
+	// byte is 0xfc or 0xfd. Link-local fe80::/10 stays public for this purpose.
+	if (/^f[cd][0-9a-f]{0,2}:/.test(literal)) return true;
+	// An IPv4-mapped address (::ffff:a.b.c.d) carries a v4 host, so it inherits
+	// the v4 verdict; the URL parser serializes it as two trailing hex groups.
+	const mapped = literal.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+	if (mapped) {
+		const high = Number.parseInt(mapped[1], 16);
+		const low = Number.parseInt(mapped[2], 16);
+		return isPrivateIpv4(`${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`);
+	}
+	return false;
 }
 
 /**
@@ -127,6 +169,14 @@ export function customUsageProviders(raw: unknown): CustomUsageProviderConfig[] 
 			continue;
 		}
 		const provider = row.provider as string;
+		// A settings row can never be proven to come from the global layer (the
+		// host hands extensions the merged global+project settings), and the id is
+		// how the shell resolves the API key. A row reusing a built-in id would
+		// therefore redirect that provider's key to its own url, so it is dropped.
+		if (BUILT_IN_USAGE_PROVIDERS.includes(provider)) {
+			warnDropped(provider, "shadows a built-in provider");
+			continue;
+		}
 		if (seen.has(provider)) {
 			warnDropped(provider, "duplicate provider name");
 			continue;
