@@ -10,7 +10,7 @@ in 93.6k · out 3.1k · cacheR 80k · cacheW 1.2k · 42 tok/s · avg 31 · +2 sa
 - `cacheR` / `cacheW` are the cached split of `in`: tokens served from cache and tokens written to cache.
 - `out` is provider-reported output. `in` `out` `cacheR` `cacheW` cover the orchestrator plus every settled subagent.
 - `tok/s` is the live decode rate of the current orchestrator response. It is a character-stream estimate (about 4 characters per token), shown only while text is arriving.
-- `avg` is the session average over every timed agent: the orchestrator plus each settled subagent, as total timed output tokens divided by total measured generation time. The orchestrator's timing is appended to the session file after every timed response; each subagent's decode timing is read from its own session file on disk (per-message `durationMs`, joined through the gentle-agents task record's `sessionPath`) and rides the same persisted child snapshot, so the average also survives resume and reload. A subagent whose timing cannot be read contributes tokens but not time — the average stays over the timed subset and never guesses.
+- `avg` is the session average over every timed agent: the orchestrator plus each settled subagent, as total timed output tokens divided by total measured generation time. The orchestrator's cumulative timing is appended to the session file as one entry per ten timed responses, with a final entry flushed on shutdown; each subagent's decode timing is read from its own session file on disk (per-message `durationMs`, joined through the gentle-agents task record's `sessionPath`) and rides the same persisted child snapshot, so the average also survives resume and reload. A subagent whose timing cannot be read contributes tokens but not time — the average stays over the timed subset and never guesses.
 - `sa <rate> tok/s` is the live decode rate of the subagents running right now, tailing their session files incrementally. It updates at message-completion cadence (when a child finishes a response, not per character) and aggregates several running children as total windowed output over total windowed duration. It disappears when no child is measurable — never a placeholder.
 - `+N sa` counts settled subagents folded into the totals. It is a count only; the live `sa <rate> tok/s` segment covers subagent throughput.
 
@@ -76,7 +76,6 @@ configured in Pi; nothing is fetched otherwise.
 | --- | --- | --- |
 | Anthropic (Claude) | rate-limit windows | built into Gentle Shell |
 | OpenAI Codex | rate-limit windows | built into Gentle Shell |
-| nan | quota | built into Gentle Shell |
 | torogoz | 7-day totals + per-model quotas | this package |
 | OpenCode Go | rolling 5h / weekly / monthly windows | this package |
 | OpenRouter | key credit limit + budget windows | this package |

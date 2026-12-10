@@ -15,8 +15,10 @@ import {
 	type UsageWindowLike,
 	type ProviderUsageLike,
 	bearerFetchSource,
+	clampPercent,
 	finiteNumber,
 	safeLabel,
+	windowSecondsUntil,
 } from "./usage-common.ts";
 
 export const TOROGOZ_PROVIDER = "torogoz";
@@ -33,14 +35,16 @@ function periodEndMs(value: unknown): number | null {
 function quotaWindows(row: Record<string, unknown>, now: number): UsageWindowLike[] {
 	const windows: UsageWindowLike[] = [];
 	const resetAt = periodEndMs(row.period_end);
-	const windowSeconds = resetAt === null ? 0 : Math.max(0, Math.round((resetAt - now) / 1000));
+	const windowSeconds = windowSecondsUntil(resetAt, now);
+	// An over-limit row saturates at 100%: the panel draws the bar from the
+	// percentage, so an overshoot would render past the end of the meter.
 	const tokens = { used: row.used_tokens, limit: row.limit_tokens };
 	if (finiteNumber(tokens.used) && finiteNumber(tokens.limit) && tokens.limit > 0) {
-		windows.push({ label: "", usedPercent: (tokens.used / tokens.limit) * 100, windowSeconds, resetAt });
+		windows.push({ label: "", usedPercent: clampPercent((tokens.used / tokens.limit) * 100), windowSeconds, resetAt });
 	}
 	const requests = { used: row.used_requests, limit: row.limit_requests };
 	if (finiteNumber(requests.used) && finiteNumber(requests.limit) && requests.limit > 0) {
-		windows.push({ label: "req", usedPercent: (requests.used / requests.limit) * 100, windowSeconds, resetAt });
+		windows.push({ label: "req", usedPercent: clampPercent((requests.used / requests.limit) * 100), windowSeconds, resetAt });
 	}
 	return windows;
 }
@@ -54,7 +58,7 @@ export function translateTorogozUsage(payload: unknown, now: number): ProviderUs
 	const tokens = (finiteNumber(totals.prompt_tokens) ? totals.prompt_tokens : 0)
 		+ (finiteNumber(totals.completion_tokens) ? totals.completion_tokens : 0);
 	const requests = finiteNumber(totals.requests) ? totals.requests : 0;
-	const days = finiteNumber(raw.window_days) ? raw.window_days : USAGE_DAYS;
+	const days = finiteNumber(raw.window_days) ? Math.round(raw.window_days) : USAGE_DAYS;
 	// Plan line carries the totals the panel cannot meter: a real plan name
 	// when the payload has one, else the account user, else the provider id.
 	const base = safeLabel(raw.plan) ?? safeLabel(raw.user) ?? TOROGOZ_PROVIDER;

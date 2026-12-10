@@ -18,13 +18,22 @@ import {
 	finiteNumber,
 	isoToMs,
 	safeLabel,
+	windowSecondsUntil,
 } from "./usage-common.ts";
 
 export const OPENROUTER_PROVIDER = "openrouter";
 export const OPENROUTER_USAGE_URL = "https://openrouter.ai/api/v1/key";
 
+/** Credit amounts above this are display noise; the plan line saturates here. */
+const MONEY_DISPLAY_CAP = 1e15;
+
 function money(value: number): string {
-	return `$${(Math.round(value * 100) / 100).toString()}`;
+	// A credit total this large is broken or hostile data, never a number
+	// anyone reads. Saturating there keeps display text intact: the raw value
+	// would render as a float exponent ("$1e+308") or overflow the cent
+	// rounding into "$Infinity".
+	const bounded = Math.min(value, MONEY_DISPLAY_CAP);
+	return `$${(Math.round(bounded * 100) / 100).toString()}`;
 }
 
 /** Translate one OpenRouter /api/v1/key payload into the shell's ProviderUsage. */
@@ -54,7 +63,7 @@ export function translateOpenrouterUsage(payload: unknown, now: number): Provide
 			if (limitUsd === null || limitUsd <= 0 || spendUsd === null) continue;
 			const usedPercent = clampPercent((spendUsd / limitUsd) * 100);
 			const resetAt = isoToMs(budget.resets_at);
-			const windowSeconds = resetAt === null ? 0 : Math.max(0, Math.round((resetAt - now) / 1000));
+			const windowSeconds = windowSecondsUntil(resetAt, now);
 			limits.push({
 				name: safeLabel(budget.scope) ?? "budget",
 				windows: [{ label: "spend", usedPercent, windowSeconds, resetAt }],

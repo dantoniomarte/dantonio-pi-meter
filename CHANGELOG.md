@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- Wiring tests for the persisted child snapshot, the revocation tombstone and the settings-to-usage-source bridge, plus behavioural assertions replacing the tautological ones in the meter and child-session suites.
+- Repository gates: `.gitignore`, a CI workflow that runs the full suite, and a `prepublishOnly` check, so a release cannot ship without the typecheck and the tests.
+
+### Changed
+- Subscription usage fetches are hardened: a redirect is a hard error (a 3xx must never replay the API key to another host or down to plaintext http), the keyed response is never cached, each attempt is abandoned after ten seconds, and a body above 1 MiB is discarded unread.
+- Dropped `usageProviders` diagnostics name the provider through `safeLabel`, so a settings file cannot inject control characters into the console.
+- `allowInsecure` is honored only for anchored private literals: 127.0.0.0/8, RFC 1918, IPv6 loopback and unique-local. Link-local (169.254.0.0/16, where cloud metadata answers) and CGNAT (100.64.0.0/10) addresses are rejected, and a hostname is never resolved through DNS.
+- A `usageProviders` row whose `provider` is a built-in id (`openrouter`, `torogoz`, `opencode`) is dropped with a diagnostic: the id is how the shell resolves that provider's API key, so a merged project settings row could redirect it to its own URL.
+- The child tail skips a tick whose previous pass is still in flight, so a slow disk join can no longer overlap the next tick.
+
+### Fixed
+- Torogoz quota windows clamp into 0-100%, so an over-limit row saturates the meter instead of overshooting it.
+- The torogoz plan line rounds a fractional `window_days` value instead of printing `7.4d`.
+- OpenRouter plan totals saturate at 1e15 credits, so a broken payload renders a bounded amount instead of `$1e+308` or `$Infinity`.
+- A custom provider row answers its configured provider id instead of the reused mapper's built-in one, and only renames a plan line the mapper itself prefixed with that built-in name.
+
 ## [0.6.1] - 2026-12-09
 
 Advisory follow-ups from the native review of the usage hardening (receipt of commit 3f65743).
@@ -40,7 +59,7 @@ Audit remediation (Gitea issues #3-#10): every finding of the 2026-12-09 audit, 
 
 ### Added
 - Strict `tsc --noEmit` typecheck gate wired into `npm test` (#8).
-- `test/meter-wiring.test.ts`: 9 wiring tests covering handler registration, the `message_end` tick lifecycle, per-fold failure independence, and session-state reset (#3, #8).
+- `test/meter-wiring.test.ts`: 12 wiring tests covering handler registration, the `message_end` tick lifecycle, per-fold failure independence, and session-state reset (#3, #8).
 
 ## [0.5.1] - 2026-11-24
 

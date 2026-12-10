@@ -22,6 +22,7 @@
 import {
 	USAGE_SOURCE_EVENT,
 	USAGE_SOURCE_SCHEMA,
+	type ProviderUsageLike,
 	type UsageSourceEvents,
 	bearerFetchSource,
 	safeLabel,
@@ -195,7 +196,26 @@ export function registerCustomUsageSources(events: UsageSourceEvents, config: Cu
 			schema: USAGE_SOURCE_SCHEMA,
 			provider: entry.provider,
 			pendingNote: `no ${entry.provider} usage yet · r to fetch`,
-			fetch: bearerFetchSource(entry.url, translate),
+			fetch: bearerFetchSource(entry.url, (payload, now) => answerAsProvider(translate(payload, now), entry.provider)),
 		});
 	}
+}
+
+/**
+ * A reused mapper answers the built-in provider id it was written for, but the
+ * shell keys the row, its API key and the panel label on the configured name,
+ * so a custom row answers that name instead.
+ *
+ * Only a leading built-in name the mapper itself prefixed to the plan
+ * (`torogoz · 7d …`, `openrouter · $12.34 used`) is renamed. Plan text the
+ * payload supplied (`basic · 7d …`, `Go Plan`) is shown exactly as reported:
+ * a custom row never invents display text.
+ */
+function answerAsProvider(usage: ProviderUsageLike | undefined, provider: string): ProviderUsageLike | undefined {
+	if (usage === undefined || usage.provider === provider) return usage;
+	const prefix = `${usage.provider} · `;
+	const plan = usage.plan !== undefined && usage.plan.startsWith(prefix)
+		? `${provider}${usage.plan.slice(usage.provider.length)}`
+		: usage.plan;
+	return { ...usage, provider, plan };
 }

@@ -389,8 +389,10 @@ export function dropChild(state: MeterState, taskId: string): boolean {
 
 /**
  * Persist the cumulative parent timing so a resumed session rebuilds the same
- * session average instead of restarting it from zero. Callers append this
- * after every timed parent response; the payload replaces on fold.
+ * session average instead of restarting it from zero. The payload is a
+ * cumulative snapshot, so callers append it on a cadence (one entry per ten
+ * timed responses) and flush a final entry on shutdown rather than writing
+ * after every response; it replaces on fold.
  * Returns true when an entry was appended.
  */
 export function persistTiming(state: MeterState, appendEntry: (customType: string, data?: unknown) => void): boolean {

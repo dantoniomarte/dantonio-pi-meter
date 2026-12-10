@@ -5,6 +5,7 @@ import {
 	USAGE_SOURCE_SCHEMA,
 	bearerFetchSource,
 	safeLabel,
+	windowSecondsUntil,
 } from "../extensions/usage-common.ts";
 import {
 	OPENCODE_USAGE_URL,
@@ -726,4 +727,165 @@ test("safeLabel truncates by code points, never splitting a surrogate pair", () 
 	// the emoji is dropped whole instead of leaving a lone surrogate.
 	const long = "a".repeat(50) + "\u{1F3AF}";
 	assert.equal(safeLabel(long), "a".repeat(47) + "…");
+});
+
+// ---------------------------------------------------------------------------
+// display bounds and one shared arithmetic (Gitea #15 R2, R3, R4)
+// ---------------------------------------------------------------------------
+
+type FetchSource = (
+	apiKey: string | undefined,
+	fetchFn: typeof fetch,
+	now: number,
+) => Promise<{ provider: string; plan?: string } | undefined>;
+
+/** The fetch source each emitted custom row registered, keyed by provider id. */
+function customSources(config: CustomUsageProviderConfig[]): Record<string, FetchSource> {
+	const sources: Record<string, FetchSource> = {};
+	registerCustomUsageSources({
+		emit: (_event, payload) => {
+			const source = payload as { provider: string; fetch: FetchSource };
+			sources[source.provider] = source.fetch;
+		},
+	}, config);
+	return sources;
+}
+
+/** A 200 response carrying one JSON payload, as a host fetch would answer. */
+function respond(payload: unknown): typeof fetch {
+	return (() => Promise.resolve(new Response(JSON.stringify(payload), { status: 200 }))) as typeof fetch;
+}
+
+test("torogoz: an over-limit quota clamps to 100% instead of overshooting the meter", () => {
+	// used_tokens and used_requests above their limits used to render as
+	// 250% and 150%: the panel draws the bar from the percentage, so an
+	// over-limit row has to saturate at full like every other mapper.
+	const usage = translateTorogozUsage(summary([
+		{ model: "glm-5.3-flash", allowance: "limited", limit_tokens: 1_000_000, used_tokens: 2_500_000, limit_requests: 500, used_requests: 750, period_end: "2026-11-20" },
+	]), NOW);
+	assert.ok(usage);
+	assert.equal(usage.limits.length, 1);
+	assert.equal(usage.limits[0].windows[0].usedPercent, 100);
+	assert.equal(usage.limits[0].windows[1].usedPercent, 100);
+	assert.equal(usage.limits[0].limitReached, true);
+});
+
+test("torogoz: a fractional window day count is rounded on the plan line", () => {
+	// The payload reports whole days; a fractional value used to leak into
+	// display text as "7.4d".
+	const fractional = (windowDays: number) => ({
+		object: "usage_summary",
+		user: "root",
+		window_days: windowDays,
+		totals: { requests: 1, prompt_tokens: 2, completion_tokens: 3 },
+		quotas: [],
+	});
+	assert.match(translateTorogozUsage(fractional(7.4), NOW)!.plan!, /root · 7d /);
+	assert.match(translateTorogozUsage(fractional(12.6), NOW)!.plan!, /root · 13d /);
+});
+
+test("openrouter: an absurd spend total clamps instead of printing a float exponent", () => {
+	// The documented field is a credit amount in dollars; a broken or hostile
+	// payload reporting 1e308 rendered as "$1e+308" (or "$Infinity" once the
+	// cent rounding overflowed). The plan line stays inside display bounds.
+	const usage = translateOpenrouterUsage({ data: { limit: null, usage: 1e308, usage_daily: 1e300 } }, NOW);
+	assert.ok(usage);
+	assert.doesNotMatch(usage.plan!, /[eE][+-]?\d/, "no exponent notation reaches the plan line");
+	assert.equal(usage.plan, "openrouter · $1000000000000000 used · $1000000000000000 today");
+	// Below the cap the exact cents still render as before.
+	assert.equal(
+		translateOpenrouterUsage({ data: { limit: null, usage: 999.999 } }, NOW)!.plan,
+		"openrouter · $1000 used",
+	);
+});
+
+test("windowSecondsUntil is the shared reset arithmetic", () => {
+	// Whole seconds until an exclusive reset instant, floored at zero: a reset
+	// already in the past is a zero-length window, never a negative one, and
+	// an absent reset is no window at all.
+	assert.equal(windowSecondsUntil(NOW + 90_500, NOW), 91);
+	assert.equal(windowSecondsUntil(NOW + 10, NOW), 0);
+	assert.equal(windowSecondsUntil(NOW - 60_000, NOW), 0);
+	assert.equal(windowSecondsUntil(null, NOW), 0);
+});
+
+test("every mapper derives its window length from the shared arithmetic", () => {
+	const resetIso = "2026-11-01T00:00:00.000Z";
+	const resetMs = Date.parse(resetIso);
+	const expected = Math.round((resetMs - NOW) / 1000);
+	assert.ok(expected > 0);
+
+	const torogoz = translateTorogozUsage(summary([
+		{ model: "glm-5.3-flash", allowance: "limited", limit_tokens: 1_000_000, used_tokens: 10, period_end: "2026-11-01" },
+	]), NOW);
+	assert.ok(torogoz);
+	assert.equal(
+		torogoz.limits[0].windows[0].windowSeconds,
+		windowSecondsUntil(Date.parse("2026-11-01T00:00:00Z"), NOW),
+		"torogoz reads its period end through the helper",
+	);
+
+	const openrouter = translateOpenrouterUsage({
+		data: { budgets: [{ scope: "member", limit_usd: 10, spend_usd: 1, resets_at: resetIso }] },
+	}, NOW);
+	assert.ok(openrouter);
+	assert.equal(openrouter.limits[0].windows[0].windowSeconds, expected);
+
+	const opencode = translateOpencodeUsage({ usage: { rolling: { percent: 10, resetsAt: resetIso } } }, NOW);
+	assert.ok(opencode);
+	assert.equal(opencode.limits[0].windows[0].windowSeconds, expected);
+});
+
+test("a usage_summary custom row answers the configured provider id", async () => {
+	// The mapper was written for the built-in provider and answers its id; the
+	// shell keys the row and its API key on the configured name, so a custom
+	// row must answer that name.
+	const sources = customSources([
+		{ provider: "myrouter", url: "https://gw.example.org/v1/usage?days=7", style: "usage_summary" },
+	]);
+	const usage = await sources.myrouter("sk-test", respond(summary([])), NOW);
+	assert.ok(usage);
+	assert.equal(usage.provider, "myrouter");
+	// This payload carries an account user, so the mapper prefixed the user to
+	// the plan; that label is the payload's, not a built-in provider name, and
+	// stays exactly as reported.
+	assert.equal(usage.plan, "root · 7d 152.7M tok · 1.2k req");
+
+	// With no plan name and no account user the mapper falls back to the
+	// built-in provider id; that is the one case a custom row renames, so the
+	// plan line never advertises a provider the row does not target.
+	const bare = await sources.myrouter("sk-test", respond({
+		object: "usage_summary",
+		window_days: 7,
+		totals: { requests: 3, prompt_tokens: 1_000, completion_tokens: 500 },
+		plan: null,
+		quotas: [],
+	}), NOW);
+	assert.ok(bare);
+	assert.equal(bare.provider, "myrouter");
+	assert.equal(bare.plan, "myrouter · 7d 1.5k tok · 3 req");
+});
+
+test("a custom row answers its configured id in every style and keeps its own labels", async () => {
+	const sources = customSources([
+		{ provider: "router-a", url: "https://a.example/v1/key", style: "openrouter" },
+		{ provider: "router-b", url: "https://b.example/v1/usage", style: "usage_summary" },
+		{ provider: "router-c", url: "https://c.example/v1/usage", style: "opencode-go" },
+	]);
+	const openrouter = await sources["router-a"]("k", respond({ data: { limit: null, usage: 12.34, usage_daily: 0.56 } }), NOW);
+	assert.ok(openrouter);
+	assert.equal(openrouter.provider, "router-a");
+	assert.equal(openrouter.plan, "router-a · $12.34 used · $0.56 today");
+
+	// A payload that carries its own plan name never had a built-in name in
+	// front of it, so the displayed plan text is exactly what the payload said.
+	const summarized = await sources["router-b"]("k", respond(summary([], "basic")), NOW);
+	assert.ok(summarized);
+	assert.equal(summarized.provider, "router-b");
+	assert.equal(summarized.plan, "basic · 7d 152.7M tok · 1.2k req");
+
+	const opencode = await sources["router-c"]("k", respond({ label: "Go Plan", usage: { rolling: { percent: 40 } } }), NOW);
+	assert.ok(opencode);
+	assert.equal(opencode.provider, "router-c");
+	assert.equal(opencode.plan, "Go Plan", "the opencode-style plan is the payload's own label");
 });

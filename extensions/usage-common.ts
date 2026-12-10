@@ -87,6 +87,17 @@ export function isoToMs(value: unknown): number | null {
 }
 
 /**
+ * Whole seconds until an exclusive reset instant, floored at zero. A reset
+ * already in the past is a zero-length window, never a negative one, and an
+ * absent reset is no window at all. Every mapper derives its window length
+ * here so one reset instant renders the same length across providers.
+ */
+export function windowSecondsUntil(resetAt: number | null, now: number): number {
+	if (resetAt === null) return 0;
+	return Math.max(0, Math.round((resetAt - now) / 1000));
+}
+
+/**
  * Node's shipping RequestInit typings omit the fetch-standard `cache` member
  * even though the runtime honors it (undici's Request exposes it); declare it
  * locally instead of asserting the whole init away.
