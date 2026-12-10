@@ -36,7 +36,7 @@ export const AVG_TIMING_TYPE = "dantonio-pi-meter:avg-timing/v1";
 
 /** Cumulative parent timing the session average needs to survive resume. */
 export interface GenerationTiming {
-	/** Accumulated parent generation time, ms. Excludes the live response. */
+	/** Accumulated generation time of output-bearing responses, ms. Excludes the live response. */
 	generationMs: number;
 	/** Output tokens of responses whose generation time is in generationMs. */
 	timedOutput: number;
@@ -163,9 +163,13 @@ export function noteDelta(state: MeterState, chars: number, now: number): void {
 
 export function endParentResponse(state: MeterState, usage: Partial<Usage> | undefined, now: number): void {
 	if (usage) addUsage(state.parent, usage);
-	if (state.liveStartedAt !== undefined) {
+	const output = usage?.output !== undefined && usage.output > 0 ? usage.output : 0;
+	// Only an output-bearing response measures generation time: an aborted or
+	// output-less turn would add wall time with zero tokens, biasing the
+	// session average down (and that bias is persisted).
+	if (state.liveStartedAt !== undefined && output > 0) {
 		state.generationMs += Math.max(0, now - state.liveStartedAt);
-		state.timedOutput += usage?.output && usage.output > 0 ? usage.output : 0;
+		state.timedOutput += output;
 	}
 	state.liveChars = 0;
 	state.liveStartedAt = undefined;
@@ -219,7 +223,8 @@ function sameUsage(a: Usage | undefined, b: Usage): boolean {
  * snapshot for its task, so a repeated task id replaces the stored snapshot
  * and its wall-time window (identical re-delivery is a no-op). Wall time is
  * settledAt - launchedAt, both provided by the caller in ms; a degenerate or
- * absent window replaces any stored one. Returns true when totals changed.
+ * absent window replaces any stored one. Returns true when the stored tokens
+ * or decode timing changed.
  */
 export function noteChild(state: MeterState, event: unknown, settledAt?: number, launchedAt?: number, timing?: ChildTiming): boolean {
 	if (!event || typeof event !== "object") return false;
@@ -249,8 +254,8 @@ export function noteChild(state: MeterState, event: unknown, settledAt?: number,
  * no-op) no matter which path delivered it. `wallMs <= 0` means unknown: a
  * degenerate or absent window replaces any stored one. Same for the decode
  * timing: absent or degenerate timing replaces any stored one, so an untimed
- * re-delivery never stacks with an older timing. Returns true when totals
- * changed.
+ * re-delivery never stacks with an older timing. Returns true when the stored
+ * tokens or decode timing changed.
  */
 function setChild(state: MeterState, taskId: string, usage: Partial<Usage>, rawWallMs: number, timing?: ChildTiming): boolean {
 	const wallMs = sanitizeWall(rawWallMs);
@@ -268,11 +273,16 @@ function setChild(state: MeterState, taskId: string, usage: Partial<Usage>, rawW
 		state.childrenMs.delete(taskId);
 		state.subagentMs -= previousMs;
 	}
-	applyChildTiming(state, taskId, timing);
-	if (sameUsage(state.children.get(taskId), snapshot)) return false;
-	if (!state.children.has(taskId)) state.subagents += 1;
-	state.children.set(taskId, snapshot);
-	return true;
+	const timingChanged = applyChildTiming(state, taskId, timing);
+	const usageChanged = !sameUsage(state.children.get(taskId), snapshot);
+	if (usageChanged) {
+		if (!state.children.has(taskId)) state.subagents += 1;
+		state.children.set(taskId, snapshot);
+	}
+	// A timing-only change is still a real change: the caller keys persistence
+	// and repaint off this boolean, so it must not fold a newly resolved timing
+	// into the in-memory average without ever persisting it.
+	return timingChanged || usageChanged;
 }
 
 /**

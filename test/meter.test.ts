@@ -96,6 +96,32 @@ test("live rate uses streamed characters only while a response is open", () => {
 	assert.equal(rates(state, 5_000).live, undefined);
 });
 
+test("a stream that ends without usage adds no generation time", () => {
+	const state = createState();
+	noteDelta(state, 400, 1_000);
+	endParentResponse(state, undefined, 2_000); // 1 s stream, no reported usage
+	assert.equal(state.generationMs, 0);
+	assert.equal(state.timedOutput, 0);
+	assert.equal(rates(state, 0).average, undefined);
+
+	// An aborted turn may still report usage with zero output. Zero tokens
+	// means there is no generation time to average over, so none is kept.
+	const aborted = createState();
+	noteDelta(aborted, 400, 1_000);
+	endParentResponse(aborted, { output: 0 }, 2_000);
+	assert.equal(aborted.generationMs, 0);
+	assert.equal(aborted.timedOutput, 0);
+});
+
+test("a stream with output still adds generation time and timed output", () => {
+	const state = createState();
+	noteDelta(state, 400, 1_000);
+	endParentResponse(state, { output: 25 }, 2_000); // 1 s / 25 tokens
+	assert.equal(state.generationMs, 1_000);
+	assert.equal(state.timedOutput, 25);
+	assert.equal(rates(state, 0).average, 25);
+});
+
 function childEvent(taskId: string, tokens: Record<string, unknown>): { taskId: string; responses: unknown[] } {
 	return { taskId, responses: [{ tokens }] };
 }
@@ -122,6 +148,32 @@ test("a repeated child snapshot replaces the stored one instead of skipping", ()
 	assert.equal(noteChild(state, second), true); // fresher snapshot wins
 	assert.deepEqual(totals(state), { input: 900, output: 60, cacheRead: 1000, cacheWrite: 0 });
 	assert.equal(state.subagents, 1);
+});
+
+test("a timing-only re-delivery is reported as a change", () => {
+	const state = createState();
+	const event = childEvent("task-1", { output: { state: "reported", value: 40 } });
+	assert.equal(noteChild(state, event), true); // first delivery: tokens only
+	assert.equal(state.childTimingMs, 0);
+	// The disk join resolves on a later delivery with identical tokens. The
+	// timing is new, so the delivery must report a change or the caller never
+	// persists the snapshot and the timing is lost on resume.
+	assert.equal(noteChild(state, event, undefined, undefined, { generationMs: 3_000, timedOutput: 40 }), true);
+	assert.equal(state.childTimingMs, 3_000);
+	assert.equal(state.childTimedOutput, 40);
+	// Identical re-delivery with identical timing still changes nothing.
+	assert.equal(noteChild(state, event, undefined, undefined, { generationMs: 3_000, timedOutput: 40 }), false);
+});
+
+test("clearing a stored child timing is reported as a change", () => {
+	const state = createState();
+	const event = childEvent("task-1", { output: { state: "reported", value: 40 } });
+	assert.equal(noteChild(state, event, undefined, undefined, { generationMs: 3_000, timedOutput: 40 }), true);
+	// Same tokens, degenerate timing: the stored timing is replaced by none,
+	// which is a real change the caller must persist too.
+	assert.equal(noteChild(state, event), true);
+	assert.equal(state.childTimingMs, 0);
+	assert.equal(state.childTimedOutput, 0);
 });
 
 test("malformed or empty child snapshots are ignored", () => {
