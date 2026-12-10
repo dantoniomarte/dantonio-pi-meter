@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync, truncateSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, appendFileSync, statSync, truncateSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,6 +52,47 @@ test("the tail counts only lines appended since the last tick", async () => {
 		// Rolling window covers both messages: 150 / 3 s.
 		assert.equal(tails.rate(), 50);
 		assert.ok(resolved >= 1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("attaching to a long child reads only the tail and still counts its latest messages", async () => {
+	const { dir, path } = tempSession();
+	try {
+		// An old, heavy message at the top of the history: a first attach that
+		// replayed the whole file would push it into the rolling window and the
+		// aggregate rate would blow up.
+		const head = assistantLine(1_000_000, 1_000) + "\n";
+		const padding = JSON.stringify({ type: "message", message: { role: "user", content: "x".repeat(1024) } }) + "\n";
+		const history = padding.repeat(80); // ~85 KiB of conversation before the tail
+		appendFileSync(path, head + history + assistantLine(300, 1_000) + "\n" + assistantLine(100, 1_000) + "\n", "utf8");
+		const size = statSync(path).size;
+		assert.ok(size > 64 * 1024, `the fixture must be larger than the first-attach window: ${size}`);
+
+		const positions: number[] = [];
+		let bytesRead = 0;
+		const tails = new LiveChildTails({
+			openFile: async (file) => {
+				const handle = await open(file, "r");
+				return {
+					stat: () => handle.stat(),
+					read: async (buffer, offset, length, position) => {
+						positions.push(position);
+						const result = await handle.read(buffer, offset, length, position);
+						bytesRead += result.bytesRead;
+						return result;
+					},
+					close: () => handle.close(),
+				};
+			},
+		});
+		tails.track("t1", async () => path);
+		assert.equal(await tails.tick(), true);
+		assert.ok(positions[0] >= size - 64 * 1024, `the first read starts in the last 64 KiB, not at ${positions[0]}`);
+		assert.ok(bytesRead <= 64 * 1024, `the first attach read ${bytesRead} bytes of a ${size}-byte history`);
+		// Only the two newest messages are windowed: 400 tokens over 2 s.
+		assert.equal(tails.rate(), 200);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

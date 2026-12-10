@@ -5,10 +5,10 @@
  * plans stay visible as consumption text instead of a lying 0%.
  */
 
-import { compact } from "./format.ts";
 import {
 	USAGE_SOURCE_EVENT,
 	USAGE_SOURCE_SCHEMA,
+	compact,
 	type UsageLimitLike,
 	type UsageSourceEvents,
 	type UsageSourceFetch,

@@ -17,7 +17,14 @@
  */
 
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	MessageEndEvent,
+	MessageUpdateEvent,
+	SessionCompactEvent,
+	SessionTreeEvent,
+} from "@earendil-works/pi-coding-agent";
 import { addUsage, renderLine } from "./format.ts";
 import { readChildSessionPath, readChildTimingRetried, resolveAgentHome } from "./child-sessions.ts";
 import { LiveChildTails } from "./child-live.ts";
@@ -38,6 +45,7 @@ import {
 	resetState,
 	totals,
 	type ChildSnapshotData,
+	type ChildTiming,
 	type MeterState,
 	setChildTiming,
 } from "./state.ts";
@@ -46,6 +54,11 @@ const WIDGET_KEY = "dantonio-pi-meter";
 const TICK_MS = 250;
 /** Timing entries ride a cadence: one per TIMING_PERSIST_CADENCE timed responses, always flushed on shutdown. */
 const TIMING_PERSIST_CADENCE = 10;
+/** Backfilled child reads in flight at once; each one opens a session file. */
+const BACKFILL_CONCURRENCY = 4;
+
+/** One child's decode-timing read: the backfill's only I/O, injectable for tests. */
+export type ChildTimingReader = (taskId: string) => Promise<ChildTiming | undefined>;
 
 /**
  * Tick source for the live line. Injectable so wiring tests can drive the
@@ -68,17 +81,34 @@ const defaultTickScheduler: TickScheduler = {
 /**
  * Children restored from older snapshots may carry no decode timing; read it
  * from their session JSONL once at session start, never blocking the line.
- * These tasks settled long ago, so the reads run in parallel and single-attempt:
- * the task record is long written, and retrying would only add latency to the
- * paint. The caller's `isCurrent` check discards the reads if the session was
- * replaced while they ran.
+ * These tasks settled long ago, so the reads run single-attempt: the task
+ * record is long written, and retrying would only add latency to the paint.
+ *
+ * The reads ride a small pool rather than an unbounded Promise.all: a resumed
+ * session can restore dozens of children, and opening every session file at
+ * once is a burst the line never needed. Results are folded by task id, so
+ * completion order is irrelevant; a failed read leaves its child untimed
+ * instead of failing the rest. The caller's `isCurrent` check discards the
+ * reads if the session was replaced while they ran.
  */
-async function backfillChildTiming(state: MeterState, agentHome: string, isCurrent: () => boolean): Promise<boolean> {
-	const results = await Promise.all(
-		[...state.children.keys()]
-			.filter((taskId) => !state.childrenTiming.has(taskId))
-			.map(async (taskId) => ({ taskId, timing: await readChildTimingRetried(agentHome, taskId, { retries: 1 }) })),
-	);
+export async function backfillChildTiming(
+	state: MeterState,
+	readTiming: ChildTimingReader,
+	isCurrent: () => boolean,
+): Promise<boolean> {
+	const pending = [...state.children.keys()].filter((taskId) => !state.childrenTiming.has(taskId));
+	const results: Array<{ taskId: string; timing?: ChildTiming }> = [];
+	let cursor = 0;
+	const worker = async (): Promise<void> => {
+		while (cursor < pending.length) {
+			const taskId = pending[cursor]!;
+			cursor += 1;
+			const timing = await readTiming(taskId).catch(() => undefined);
+			results.push({ taskId, timing });
+		}
+	};
+	const workers = Math.min(BACKFILL_CONCURRENCY, pending.length);
+	await Promise.all(Array.from({ length: workers }, () => worker()));
 	// The session can be replaced while the reads run: a /new or /resume already
 	// reset the state, so folding now would resurrect the previous session's
 	// children into the fresh one.
@@ -89,24 +119,6 @@ async function backfillChildTiming(state: MeterState, agentHome: string, isCurre
 		if (timing && setChildTiming(state, taskId, timing)) changed = true;
 	}
 	return changed;
-}
-
-interface AssistantEvent {
-	message: { role?: string; usage?: Partial<MeterState["parent"]> };
-	assistantMessageEvent?: { type?: string; delta?: string };
-}
-
-interface CompactEvent {
-	compactionEntry?: { usage?: Partial<MeterState["parent"]> };
-}
-
-/**
- * Tree navigation carries the branch summary it generated, if any. The summary
- * is produced by an LLM call whose usage lands only in the branch_summary entry
- * (never in a message_end), so it is folded from here.
- */
-interface TreeEvent {
-	summaryEntry?: { usage?: Partial<MeterState["parent"]> };
 }
 
 interface ChildMetricsEvent {
@@ -294,10 +306,15 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 				// Timing stays live-only.
 			}
 		}
-		agentHome = resolveAgentHome();
+		const home = resolveAgentHome();
+		agentHome = home;
 		// Snapshots restored from older sessions (or persisted untimed) get their
 		// decode timing from disk, fire-and-forget: the line paints when it lands.
-		void backfillChildTiming(state, agentHome, () => epoch === sessionEpoch)
+		void backfillChildTiming(
+			state,
+			(taskId) => readChildTimingRetried(home, taskId, { retries: 1 }),
+			() => epoch === sessionEpoch,
+		)
 			.then((changed) => {
 				if (changed) paint(true);
 			})
@@ -329,19 +346,17 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 		paint(true);
 	});
 
-	pi.on("message_update", async (event) => {
-		const update = event as AssistantEvent;
-		if (update.message?.role !== "assistant") return;
-		const payload = update.assistantMessageEvent;
-		if (payload?.type !== "text_delta" && payload?.type !== "thinking_delta" && payload?.type !== "toolcall_delta") return;
-		noteDelta(state, payload.delta?.length ?? 0, Date.now());
+	pi.on("message_update", async (event: MessageUpdateEvent) => {
+		if (event.message.role !== "assistant") return;
+		const payload = event.assistantMessageEvent;
+		if (payload.type !== "text_delta" && payload.type !== "thinking_delta" && payload.type !== "toolcall_delta") return;
+		noteDelta(state, payload.delta.length, Date.now());
 		ensureTick();
 	});
 
-	pi.on("message_end", async (event) => {
-		const update = event as AssistantEvent;
-		if (update.message?.role === "assistant") {
-			endParentResponse(state, update.message.usage, Date.now());
+	pi.on("message_end", async (event: MessageEndEvent) => {
+		if (event.message.role === "assistant") {
+			endParentResponse(state, event.message.usage, Date.now());
 			// Timing entries are cumulative and last-wins on fold, so one entry per
 			// cadence (plus the shutdown flush) restores the average without
 			// growing the session file by a block per response.
@@ -353,27 +368,28 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 			return;
 		}
 		// Summary tool results carry their own usage in canonical totals.
-		if (update.message?.role === "toolResult" && update.message.usage) {
-			addUsage(state.parent, update.message.usage);
+		if (event.message.role === "toolResult" && event.message.usage) {
+			addUsage(state.parent, event.message.usage);
 			paint(true);
 		}
 	});
 
 	// A fresh compaction's summary tokens land as a compaction entry in the
 	// session file; fold them as they happen so the line stays reconciled.
-	pi.on("session_compact", async (event) => {
-		const entry = (event as CompactEvent).compactionEntry;
-		if (entry?.usage) {
+	pi.on("session_compact", async (event: SessionCompactEvent) => {
+		const entry = event.compactionEntry;
+		if (entry.usage) {
 			addUsage(state.parent, entry.usage);
 			paint(true);
 		}
 	});
 
 	// A tree-navigation summary is a branch_summary entry generated by its own
-	// LLM call. session_start's history fold already counts it on resume, so the
-	// live event folds it the same way and the line reconciles immediately.
-	pi.on("session_tree", async (event) => {
-		const entry = (event as TreeEvent).summaryEntry;
+	// LLM call: its usage lands only in that entry, never in a message_end.
+	// session_start's history fold already counts it on resume, so the live
+	// event folds it the same way and the line reconciles immediately.
+	pi.on("session_tree", async (event: SessionTreeEvent) => {
+		const entry = event.summaryEntry;
 		if (entry?.usage) {
 			addUsage(state.parent, entry.usage);
 			paint(true);

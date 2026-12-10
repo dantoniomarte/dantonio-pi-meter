@@ -10,6 +10,8 @@
  * the API key to another host or down to plaintext http), the keyed response
  * is never cached, each attempt is capped at ten seconds, and a body above
  * 1 MiB is discarded unread so a hostile endpoint cannot buffer unbounded data.
+ * The module also owns the compact token-count formatter the meter line and the
+ * provider plan lines share, so one set of numbers renders one way.
  */
 
 export const USAGE_SOURCE_EVENT = "gentle-pi:usage-source/v1";
@@ -58,6 +60,19 @@ export function finiteNumber(value: unknown): value is number {
 
 export function clampPercent(value: number): number {
 	return Math.max(0, Math.min(100, value));
+}
+
+/** 999 -> "999", 1234 -> "1.2k", 12_300_000 -> "12.3M". */
+export function compact(value: number): string {
+	if (!Number.isFinite(value) || value <= 0) return "0";
+	if (value >= 1_000_000) return `${trimDecimal((value / 1_000_000).toFixed(1))}M`;
+	if (value >= 1_000) return `${trimDecimal((value / 1_000).toFixed(1))}k`;
+	return String(Math.floor(value));
+}
+
+/** A fixed one-decimal string without its trailing ".0": "12.0" -> "12". */
+export function trimDecimal(text: string): string {
+	return text.endsWith(".0") ? text.slice(0, -2) : text;
 }
 
 /**

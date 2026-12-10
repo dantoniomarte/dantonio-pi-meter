@@ -7,6 +7,8 @@
  * partial line); new timed assistant messages enter a last-five rolling
  * window, and the aggregate rate is total windowed output over total windowed
  * duration across running children — sum over sum, never a mean of rates.
+ * A child's first attach starts inside the last 64 KiB of its file, so a long
+ * running session is not replayed from byte 0 for a five-message window.
  *
  * All reads are best-effort: a missing file or an unreadable line degrades to
  * "no rate", never to an invented number.
@@ -46,8 +48,17 @@ const WINDOW = 5;
 const MAX_REMAINDER = 1_048_576;
 /** Path-resolution attempts before a child degrades to "no live rate". */
 const MAX_PATH_ATTEMPTS = 40;
-/** Per-tick read cap so one pathological file cannot stall the line. */
-const MAX_READ_BYTES = 8 * 1_048_576;
+/**
+ * Per-read byte cap: a tick reads at most this much, and a session file above
+ * it is never buffered whole (the timing join in child-sessions shares it).
+ */
+export const MAX_READ_BYTES = 8 * 1_048_576;
+/**
+ * First attach looks back at most this far. Only the newest messages can enter
+ * the last-WINDOW rolling window, so replaying a long child's whole history
+ * would cost reads whose lines the window drops anyway.
+ */
+const FIRST_ATTACH_BYTES = 64 * 1024;
 
 interface TailState {
 	path?: string;
@@ -55,6 +66,12 @@ interface TailState {
 	offset: number;
 	/** Undecoded bytes of the line still arriving. */
 	remainder: Buffer;
+	/**
+	 * True once the tail positioned itself on its first stat. A truncation reset
+	 * re-reads from the start of the rewritten file; only the very first attach
+	 * to a long history starts at its end.
+	 */
+	primed: boolean;
 	window: TimedMessage[];
 	/** Last seen mtime, to detect truncate-and-rewrite at the same size. */
 	mtimeMs?: number;
@@ -107,7 +124,7 @@ export class LiveChildTails {
 	/** Start tailing one running child. Returns false if already tracked. */
 	track(taskId: string, resolvePath: PathResolver): boolean {
 		if (this.tails.has(taskId)) return false;
-		this.tails.set(taskId, { pathAttempts: 0, offset: 0, remainder: Buffer.alloc(0), window: [], resolvePath, reading: false });
+		this.tails.set(taskId, { pathAttempts: 0, offset: 0, remainder: Buffer.alloc(0), window: [], primed: false, resolvePath, reading: false });
 		return true;
 	}
 
@@ -186,7 +203,11 @@ export class LiveChildTails {
 		return changed;
 	}
 
-	/** Drop a tail's decoded state, keeping its path and read attempts. */
+	/**
+	 * Drop a tail's decoded state, keeping its path, its read attempts and its
+	 * first-attach marker: a truncation reset re-reads the rewritten file from
+	 * its start and must never jump to the tail again.
+	 */
 	private resetTail(tail: TailState): void {
 		tail.offset = 0;
 		tail.remainder = Buffer.alloc(0);
@@ -223,7 +244,14 @@ export class LiveChildTails {
 			// touch the tail it was reading.
 			if (!this.isTracked(taskId, tail)) return false;
 			const size = stat.size;
-			if (size < tail.offset || (size <= tail.offset && tail.mtimeMs !== undefined && stat.mtimeMs !== tail.mtimeMs)) {
+			if (!tail.primed) {
+				// First attach to a child that may already be long: start near the end
+				// of the file instead of replaying a history the window cannot hold.
+				// The remainder stays empty, so a line cut by the window start parses
+				// as the fragment it is and is skipped — never decoded as a message.
+				tail.offset = Math.max(0, size - FIRST_ATTACH_BYTES);
+				tail.primed = true;
+			} else if (size < tail.offset || (size <= tail.offset && tail.mtimeMs !== undefined && stat.mtimeMs !== tail.mtimeMs)) {
 				// Truncated, or truncated and rewritten at the same size: start
 				// over instead of reading garbage or missing the rewrite.
 				this.resetTail(tail);

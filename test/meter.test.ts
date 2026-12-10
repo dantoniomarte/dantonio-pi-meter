@@ -209,13 +209,12 @@ test("dropChild removes a revoked subagent from the totals", () => {
 	assert.equal(dropChild(state, "never-seen"), false);
 });
 
-test("a child's wall time feeds the settled-task aggregates", () => {
+test("a child's wall time is kept per settled task", () => {
 	const state = createState();
 	// Task 1: 3,000 ms of wall time, 600 output tokens; task 2: 2,000 ms, 240.
 	noteChild(state, childEvent("task-1", { output: { state: "reported", value: 600 } }), 5_000, 2_000);
 	noteChild(state, childEvent("task-2", { output: { state: "reported", value: 240 } }), 4_000, 2_000);
-	// The aggregate is total wall time over total tokens (not the mean).
-	assert.equal(state.subagentMs, 5_000);
+	// Each task's window stays its own: settledAt minus its own launchedAt.
 	assert.equal(state.childrenMs.get("task-1"), 3_000);
 	assert.equal(state.childrenMs.get("task-2"), 2_000);
 	assert.equal(totals(state).output, 840);
@@ -226,8 +225,8 @@ test("dropping a revoked task removes its wall time and tokens from the aggregat
 	noteChild(state, childEvent("task-1", { output: { state: "reported", value: 600 } }), 5_000, 2_000);
 	noteChild(state, childEvent("task-2", { output: { state: "reported", value: 240 } }), 4_000, 2_000);
 	assert.equal(dropChild(state, "task-1"), true);
-	assert.equal(state.subagentMs, 2_000);
 	assert.equal(state.childrenMs.has("task-1"), false);
+	assert.equal(state.childrenMs.get("task-2"), 2_000);
 	assert.equal(totals(state).output, 240);
 });
 
@@ -235,23 +234,32 @@ test("a replacement snapshot replaces wall time instead of stacking it", () => {
 	const state = createState();
 	noteChild(state, childEvent("task-1", { output: { state: "reported", value: 600 } }), 5_000, 2_000);
 	// Re-delivery with a fresh settledAt and more tokens: the stored window is
-	// replaced, never added to (stacking would make subagentMs 6,000).
+	// replaced, never summed onto the previous one (which would answer 6,000).
 	noteChild(state, childEvent("task-1", { output: { state: "reported", value: 900 } }), 9_000, 6_000);
-	assert.equal(state.subagentMs, 3_000);
 	assert.equal(state.childrenMs.get("task-1"), 3_000);
 });
 
 test("a degenerate window stores no wall time even when tokens arrive", () => {
 	const state = createState();
-	assert.equal(state.subagentMs, 0);
 	// A degenerate window (settle at launch, or settle before launch) stores no
-	// time, so the aggregate stays at zero while the tokens still count.
+	// time while the tokens still count.
 	noteChild(state, childEvent("task-1", { output: { state: "reported", value: 600 } }), 5_000, 5_000);
-	assert.equal(state.subagentMs, 0);
 	assert.equal(state.childrenMs.has("task-1"), false);
 	noteChild(state, childEvent("task-2", { output: { state: "reported", value: 600 } }), 4_000, 5_000);
-	assert.equal(state.subagentMs, 0);
+	assert.equal(state.childrenMs.has("task-2"), false);
 	assert.equal(totals(state).output, 1_200);
+});
+
+test("MeterState no longer carries the write-only wall-time aggregate", () => {
+	// Reported wall time used to be summed into a state field nothing read: the
+	// line renders only the settled-task count, and each task's window lives in
+	// childrenMs (which the persisted snapshot reads). Compile-time guard, so a
+	// reintroduced aggregate fails tsc instead of quietly going write-only again.
+	// @ts-expect-error subagentMs was removed from MeterState (Gitea issue #16 R2)
+	const removed: number = createState().subagentMs;
+	assert.equal(removed, undefined);
+	// The public totals() shape is untouched by the removal.
+	assert.deepEqual(Object.keys(totals(createState())).sort(), ["cacheRead", "cacheWrite", "input", "output"]);
 });
 
 test("renderLine shows the subagent count without a rate marker", () => {
@@ -339,7 +347,7 @@ test("foldChildEntries restores subagent snapshots from persisted entries", () =
 	assert.equal(foldChildEntries(state, entries), 2);
 	assert.equal(state.subagents, 2);
 	assert.deepEqual(totals(state), { input: 500, output: 60, cacheRead: 0, cacheWrite: 8 });
-	assert.equal(state.subagentMs, 2_000);
+	assert.equal(state.childrenMs.get("t2"), 2_000);
 });
 
 test("foldEntries never touches child snapshot entries (no double counting)", () => {
@@ -390,7 +398,6 @@ test("persisted wall time replaces instead of stacking", () => {
 	const state = createState();
 	foldChildEntries(state, [childEntry("t1", { output: 600, wallMs: 5_000 })]);
 	foldChildEntries(state, [childEntry("t1", { output: 900, wallMs: 8_000 })]);
-	assert.equal(state.subagentMs, 8_000);
 	assert.equal(state.childrenMs.get("t1"), 8_000);
 });
 
@@ -409,7 +416,7 @@ test("applyChildSnapshot accepts the exact shape appendEntry persists", () => {
 	const state = createState();
 	assert.equal(applyChildSnapshot(state, { taskId: "t1", input: 500, output: 40, wallMs: 2_000 }), true);
 	assert.deepEqual(totals(state), { input: 500, output: 40, cacheRead: 0, cacheWrite: 0 });
-	assert.equal(state.subagentMs, 2_000);
+	assert.equal(state.childrenMs.get("t1"), 2_000);
 	// The bus event path stays compatible: same semantics, derived fields.
 	assert.equal(noteChild(state, childUsageEvent("t2", { input: 100, output: 5 })), true);
 	assert.equal(state.subagents, 2);
@@ -424,17 +431,15 @@ test("implausible persisted wall time is dropped, tokens still count", () => {
 	assert.equal(applyChildSnapshot(state, { taskId: "t1", output: 600, wallMs: 1_795_437_201_732 }), true);
 	assert.equal(state.subagents, 1);
 	assert.deepEqual(totals(state), { input: 0, output: 600, cacheRead: 0, cacheWrite: 0 });
-	assert.equal(state.subagentMs, 0);
 	assert.equal(state.childrenMs.has("t1"), false);
 });
 
 test("wall time up to one day stays plausible, beyond it is dropped", () => {
 	const state = createState();
 	assert.equal(applyChildSnapshot(state, { taskId: "t1", output: 600, wallMs: 86_400_000 }), true);
-	assert.equal(state.subagentMs, 86_400_000);
+	assert.equal(state.childrenMs.get("t1"), 86_400_000);
 	assert.equal(applyChildSnapshot(state, { taskId: "t2", output: 600, wallMs: 86_400_001 }), true);
 	assert.equal(state.childrenMs.has("t2"), false);
-	assert.equal(state.subagentMs, 86_400_000);
 });
 
 // --- cumulative decode timing plausibility -------------------------------

@@ -1,5 +1,12 @@
 /** Pure formatting for the one-line meter. No terminal, no timers. */
 
+import { compact, trimDecimal } from "./usage-common.ts";
+
+// The token-count formatter lives with the usage sources' shared helpers: the
+// meter line and every provider plan line print the same magnitudes, so there
+// is exactly one implementation. Re-exported here for the meter's consumers.
+export { compact };
+
 export interface Usage {
 	input: number;
 	output: number;
@@ -7,13 +14,16 @@ export interface Usage {
 	cacheWrite: number;
 }
 
+/** The four canonical usage counters, in the order the line renders them. */
+export const USAGE_FIELDS = ["input", "output", "cacheRead", "cacheWrite"] as const;
+
 export function emptyUsage(): Usage {
 	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
 export function addUsage(into: Usage, from: Partial<Usage> | null | undefined): void {
 	if (!from) return;
-	for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+	for (const key of USAGE_FIELDS) {
 		const value = from[key];
 		if (typeof value === "number" && Number.isFinite(value) && value > 0) into[key] += value;
 	}
@@ -28,24 +38,12 @@ export function sumUsage(a: Usage, b: Usage): Usage {
 	};
 }
 
-/** 999 -> "999", 1234 -> "1.2k", 12_300_000 -> "12.3M". */
-export function compact(value: number): string {
-	if (!Number.isFinite(value) || value <= 0) return "0";
-	if (value >= 1_000_000) return `${trim((value / 1_000_000).toFixed(1))}M`;
-	if (value >= 1_000) return `${trim((value / 1_000).toFixed(1))}k`;
-	return String(Math.floor(value));
-}
-
-function trim(text: string): string {
-	return text.endsWith(".0") ? text.slice(0, -2) : text;
-}
-
 export function formatRate(tokensPerSecond: number | undefined): string {
 	if (tokensPerSecond === undefined || !Number.isFinite(tokensPerSecond) || tokensPerSecond <= 0) return "–";
 	if (tokensPerSecond >= 100) return String(Math.round(tokensPerSecond));
 	// A rate that rounds to zero is still a live rate: the dash is honest
 	// ("unmeasurably slow"), a printed "0" would be a fake number.
-	const shown = trim(tokensPerSecond.toFixed(1));
+	const shown = trimDecimal(tokensPerSecond.toFixed(1));
 	return shown === "0" ? "–" : shown;
 }
 

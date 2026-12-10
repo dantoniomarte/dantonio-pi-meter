@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { parseTimedMessages, readChildTiming, readChildTimingRetried, resolveAgentHome, type ChildTiming } from "../extensions/child-sessions.ts";
+import { MAX_READ_BYTES } from "../extensions/child-live.ts";
 import { applyChildSnapshot, createState, dropChild, endParentResponse, foldChildEntries, noteChild, noteDelta, rates, totals } from "../extensions/state.ts";
 
 const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -180,7 +181,7 @@ test("parent-only behavior is unchanged without child timing", () => {
 	assert.equal(rates(state, 0).average, 50);
 	noteChild(state, childUsageEvent("t1", { output: 40 }), 5_000, 2_000);
 	assert.equal(rates(state, 0).average, 50); // still parent-only
-	assert.equal(state.subagentMs, 3_000); // task wall time kept as a persisted aggregate
+	assert.equal(state.childrenMs.get("t1"), 3_000); // task wall time kept as its persisted window
 	assert.equal(rates(state, 0).average, 50); // parent-only: no derived rate
 });
 
@@ -230,6 +231,43 @@ test("readChildTiming degrades honestly on missing record, session, or unsafe id
 		writeFileSync(join(agentHome, "gentle-agents", "tasks", "task-3.json"), JSON.stringify({ task: { id: "task-3" } }));
 		assert.equal(await readChildTiming(agentHome, "task-3"), undefined); // no sessionPath
 		assert.equal(await readChildTiming(agentHome, "../escape"), undefined); // unsafe id never touches disk
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// --- disk join: bounded read (Gitea #16 R3, #12) ---------------------------
+
+test("a session file above the read cap yields no timing instead of being read", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	try {
+		const agentHome = join(dir, "agent");
+		// Timed messages sit at both ends, so no read of any part of this file
+		// could miss timing: `undefined` proves the cap refused it unread.
+		const sessionFile = writeTaskSession(
+			agentHome,
+			"task-1",
+			assistantLine(100, 2_000) + "\n" + "\n".repeat(MAX_READ_BYTES) + assistantLine(50, 1_000),
+		);
+		assert.ok(statSync(sessionFile).size > MAX_READ_BYTES, "the fixture must exceed the shared cap");
+		assert.equal(await readChildTiming(agentHome, "task-1"), undefined);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a sessionPath that is not a regular file is skipped", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	try {
+		const agentHome = join(dir, "agent");
+		// A directory is the safest non-regular stand-in here: opening a named
+		// pipe would block the reader instead of failing it.
+		const notAFile = join(agentHome, "gentle-agents", "sessions", "task-1.jsonl");
+		mkdirSync(notAFile, { recursive: true });
+		const tasks = join(agentHome, "gentle-agents", "tasks");
+		mkdirSync(tasks, { recursive: true });
+		writeFileSync(join(tasks, "task-1.json"), JSON.stringify({ task: { id: "task-1", sessionPath: notAFile } }));
+		assert.equal(await readChildTiming(agentHome, "task-1"), undefined);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

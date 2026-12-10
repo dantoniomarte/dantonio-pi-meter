@@ -15,8 +15,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import meterExtension from "../extensions/meter.ts";
-import { AVG_TIMING_TYPE, CHILD_SNAPSHOT_TYPE, createState, foldChildEntries, totals } from "../extensions/state.ts";
+import meterExtension, { backfillChildTiming } from "../extensions/meter.ts";
+import { AVG_TIMING_TYPE, CHILD_SNAPSHOT_TYPE, createState, foldChildEntries, noteChild, setChildTiming, totals } from "../extensions/state.ts";
 import { USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA } from "../extensions/usage-common.ts";
 import { OPENROUTER_USAGE_URL } from "../extensions/usage-openrouter.ts";
 
@@ -867,4 +867,74 @@ test("a revocation that drops no stored task appends no tombstone", async () => 
 		);
 		assert.equal(host.lines.length, painted, "an id that drops nothing repaints nothing");
 	});
+});
+
+// --- 14. bounded backfill reads (Gitea issue #16 R4, #12) -------------------
+//
+// A resumed session can restore dozens of child snapshots without decode
+// timing, and the backfill used to fire one disk join per restored child
+// through an unbounded Promise.all: every session file opened at once. The
+// reads now ride a small pool, and each result is folded by task id, so
+// completion order is irrelevant.
+
+/** A state restored with untimed children, as a resume fold leaves it. */
+function restoredChildren(taskIds: string[]): ReturnType<typeof createState> {
+	const state = createState();
+	for (const taskId of taskIds) noteChild(state, childUsageEvent(taskId, { output: 10 }, 0));
+	return state;
+}
+
+test("the restored-child backfill reads at most four session files at once", async () => {
+	const taskIds = Array.from({ length: 10 }, (_, index) => `task-${index}`);
+	const state = restoredChildren(taskIds);
+	let inFlight = 0;
+	let peak = 0;
+	const changed = await backfillChildTiming(state, async () => {
+		inFlight += 1;
+		peak = Math.max(peak, inFlight);
+		await new Promise((resolve) => setImmediate(resolve));
+		inFlight -= 1;
+		return { generationMs: 1_000, timedOutput: 10 };
+	}, () => true);
+	assert.equal(changed, true, "the resolved timings change the aggregate");
+	assert.equal(peak, 4, "at most four session reads run at once");
+	assert.equal(inFlight, 0, "every read settles");
+	assert.equal(state.childTimingMs, 10_000, "all ten restored children folded their timing");
+	assert.equal(state.childTimedOutput, 100);
+});
+
+test("the backfill folds each timing into the task it was read for", async () => {
+	const state = restoredChildren(["slow", "fast"]);
+	await backfillChildTiming(state, async (taskId) => {
+		if (taskId === "slow") await new Promise((resolve) => setTimeout(resolve, 5));
+		return taskId === "slow" ? { generationMs: 4_000, timedOutput: 10 } : { generationMs: 2_000, timedOutput: 10 };
+	}, () => true);
+	// The slow read lands last; folding by task id keeps each timing with its
+	// own child instead of relying on the completion order.
+	assert.deepEqual(state.childrenTiming.get("slow"), { generationMs: 4_000, timedOutput: 10 });
+	assert.deepEqual(state.childrenTiming.get("fast"), { generationMs: 2_000, timedOutput: 10 });
+	assert.equal(state.childTimingMs, 6_000);
+});
+
+test("the backfill reads only the children still missing timing", async () => {
+	const state = restoredChildren(["timed", "untimed"]);
+	assert.equal(setChildTiming(state, "timed", { generationMs: 1_000, timedOutput: 10 }), true);
+	const read: string[] = [];
+	await backfillChildTiming(state, async (taskId) => {
+		read.push(taskId);
+		return undefined;
+	}, () => true);
+	assert.deepEqual(read, ["untimed"], "a restored timing is never re-read from disk");
+});
+
+test("a backfill from a replaced session folds nothing", async () => {
+	const state = restoredChildren(["task-1"]);
+	let read = 0;
+	const changed = await backfillChildTiming(state, async () => {
+		read += 1;
+		return { generationMs: 1_000, timedOutput: 10 };
+	}, () => false);
+	assert.equal(read, 1, "the read ran before the session changed");
+	assert.equal(changed, false);
+	assert.equal(state.childTimingMs, 0, "the replaced session's timing is discarded");
 });
