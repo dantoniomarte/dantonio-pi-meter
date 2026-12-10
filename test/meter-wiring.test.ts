@@ -79,6 +79,8 @@ interface Host {
 	sessionStart(entries?: unknown[]): Promise<void>;
 	messageUpdate(delta?: string): Promise<void>;
 	messageEnd(event: unknown): Promise<void>;
+	/** Fire a tree navigation with the branch summary the host appended, if any. */
+	sessionTree(summaryEntry?: unknown): Promise<void>;
 	shutdown(): Promise<void>;
 	status(taskId: string, status?: string): void;
 	/** Drive one child metrics event through the bus and await its settle path. */
@@ -205,6 +207,12 @@ function createHost(options: HostOptions = {}): Host {
 		await handler(event, ctx);
 	}
 
+	async function sessionTree(summaryEntry?: unknown): Promise<void> {
+		const handler = handlers.get("session_tree");
+		assert.ok(handler, "session_tree handler must be registered");
+		await handler({ type: "session_tree", newLeafId: "leaf-2", oldLeafId: "leaf-1", summaryEntry }, ctx);
+	}
+
 	async function shutdown(): Promise<void> {
 		const handler = handlers.get("session_shutdown");
 		assert.ok(handler, "session_shutdown handler must be registered");
@@ -254,6 +262,7 @@ function createHost(options: HostOptions = {}): Host {
 		sessionStart,
 		messageUpdate,
 		messageEnd,
+		sessionTree,
 		shutdown,
 		status,
 		childMetrics,
@@ -266,10 +275,10 @@ function createHost(options: HostOptions = {}): Host {
 
 test("the meter wires every lifecycle handler and child bus topic", () => {
 	const host = createHost();
-	for (const event of ["session_start", "message_update", "message_end", "session_compact", "session_shutdown"]) {
+	for (const event of ["session_start", "message_update", "message_end", "session_compact", "session_tree", "session_shutdown"]) {
 		assert.equal(host.handlers.has(event), true, `${event} handler missing`);
 	}
-	assert.equal(host.handlers.size, 5);
+	assert.equal(host.handlers.size, 6);
 	for (const topic of [STATUS_EVENT, METRICS_EVENT, REVOKED_EVENT]) {
 		assert.equal(host.bus.has(topic), true, `${topic} subscription missing`);
 	}
@@ -747,4 +756,115 @@ test("an unreadable settings file registers no custom source and never crashes",
 	assert.deepEqual(providers.filter((provider) => !builtins.has(provider as string)), [], "no settings-derived usage source");
 	assert.equal(host.setWidgetCalls(), 1, "the session still installs its widget");
 	assert.notEqual(host.lastLine(), "", "the meter still paints after the settings failure");
+});
+
+// --- 11. live tree-summary fold (Gitea issue #13 R1) -----------------------
+//
+// Navigating the session tree can generate a branch summary through an LLM
+// call whose usage lands in the branch_summary entry, never in a message_end.
+// session_start's history fold already counts that entry on resume; these
+// tests lock the live fold, so the line reconciles with /session-info at the
+// moment the summary arrives instead of waiting for the next session start.
+
+test("session_tree folds the summary entry's usage into the parent totals", async () => {
+	const host = createHost();
+	await host.sessionStart();
+	assert.match(host.lastLine(), /in 0/, "the fresh session starts empty");
+
+	await host.sessionTree({
+		type: "branch_summary",
+		fromId: "entry-1",
+		summary: "condensed branch",
+		usage: { input: 300, output: 70, cacheRead: 50, cacheWrite: 20 },
+	});
+	const line = host.lastLine();
+	// `in` is the full prompt volume: input + cacheRead + cacheWrite.
+	assert.match(line, /in 370/, line);
+	assert.match(line, /out 70/, line);
+	assert.match(line, /cacheR 50/, line);
+	assert.match(line, /cacheW 20/, line);
+
+	// The fold is driven by the entry, not by the event's arrival: a tree
+	// navigation without a summary, or with a usage-less one, adds nothing.
+	const settled = host.lastLine();
+	await host.sessionTree(undefined);
+	await host.sessionTree({ type: "branch_summary", fromId: "entry-1", summary: "no usage" });
+	assert.equal(host.lastLine(), settled, "a usage-less tree event must not move the totals");
+});
+
+// --- 12. per-session epoch (Gitea issue #13 R2) ---------------------------
+//
+// Both async paths that join child data from disk capture their session's
+// epoch before the first await and discard their result when a session_start
+// moved it: a /new or /resume inside the retry window must not fold the
+// previous session's child into the fresh state, nor persist it there.
+
+test("a re-fired session_start stops the cadence and drops stale child tails", async () => {
+	await withAgentHome(async () => {
+		const host = createHost();
+		await host.sessionStart();
+		host.status("task-1", "running");
+		assert.equal(host.scheduler.running, true, "a running child starts the tail cadence");
+
+		// /new or /resume re-fires session_start on the same instance. The old
+		// session's tail must not survive into the new one: a cadence that keeps
+		// running would read the previous session's child into the fresh line.
+		await host.sessionStart();
+		assert.equal(host.scheduler.running, false, "a re-fired start must stop the shared tick");
+		const painted = host.lines.length;
+		host.scheduler.beat();
+		assert.equal(host.lines.length, painted, "the stopped cadence must not keep tailing the old child");
+	});
+});
+
+test("a settle that outlives its session neither folds nor persists into the next one", async () => {
+	// The settle path awaits a disk join with a bounded retry budget. A /new or
+	// /resume inside that window replaces the state, so the in-flight settle
+	// belongs to a session that is already gone.
+	await withAgentHome(async (agentHome) => {
+		const host = createHost();
+		await host.sessionStart();
+		const fresh = host.lastLine();
+
+		// The task record does not exist yet, so the disk join sleeps and retries.
+		const settling = host.childMetrics(childUsageEvent("task-a", { input: 120, output: 40 }, performance.now() - 2_000));
+		// Let the handler reach its retry sleep, then replace the session. The
+		// fixture lands afterwards, so the join resolves inside the old session's
+		// window and the epoch check is the only thing that can discard it.
+		await new Promise((resolve) => setImmediate(resolve));
+		await host.sessionStart();
+		writeChildSession(agentHome, "task-a");
+		await settling;
+
+		const snapshots = host.appended.filter((entry) => entry.customType === CHILD_SNAPSHOT_TYPE);
+		assert.deepEqual(snapshots, [], "a settle from the previous session must not be persisted");
+		assert.equal(host.lastLine(), fresh, "the fresh session's line must not inherit the old child");
+		assert.doesNotMatch(host.lastLine(), /sa/, "the stale child must not count as a subagent");
+	});
+});
+
+// --- 13. revocation payload contract (Gitea issue #13 R3) -----------------
+//
+// The installed gentle-pi 5.1.0 source documents this topic as a LOCAL event
+// carrying the session join, not a task id: lib/runtime-metrics-children.ts:9
+// ("Contains only the local session join"), and both listeners compare the
+// payload to the session id (extensions/runtime-metrics.ts:56 against
+// live.id = ctx.sessionManager.getSessionId(), extensions/gentle-agents.ts:1002
+// against activeSessionId()). The handler therefore keeps its best-effort
+// string task-id reading and persists a tombstone only for a task it actually
+// dropped: a session id matches no stored task, so it must write nothing.
+
+test("a revocation that drops no stored task appends no tombstone", async () => {
+	await withAgentHome(async () => {
+		const host = createHost();
+		await host.sessionStart();
+		const painted = host.lines.length;
+		host.revoke("session-9f2c1d");
+		assert.deepEqual(
+			host.appended.filter((entry) => entry.customType === CHILD_SNAPSHOT_TYPE),
+			[],
+			"nothing was stored, so there is nothing to tombstone",
+		);
+		assert.equal(host.lines.length, painted, "an id that drops nothing repaints nothing");
+	});
 });
