@@ -59,6 +59,12 @@ interface TailState {
 	/** Last seen mtime, to detect truncate-and-rewrite at the same size. */
 	mtimeMs?: number;
 	resolvePath: PathResolver;
+	/**
+	 * True while one read of this child is in flight. It lives on the tail, not
+	 * on the instance: a handle that never settles must hold up its own child
+	 * only, and untracking that child drops the flag with the rest of its state.
+	 */
+	reading: boolean;
 }
 
 type PathResolver = () => Promise<string | null | undefined>;
@@ -93,8 +99,6 @@ export interface LiveChildTailsOptions {
 export class LiveChildTails {
 	private tails = new Map<string, TailState>();
 	private readonly openFile: TailOpener;
-	/** True while one `tick()` is still reading; the re-entrancy guard below. */
-	private ticking = false;
 
 	constructor(options: LiveChildTailsOptions = {}) {
 		this.openFile = options.openFile ?? defaultOpenFile;
@@ -103,7 +107,7 @@ export class LiveChildTails {
 	/** Start tailing one running child. Returns false if already tracked. */
 	track(taskId: string, resolvePath: PathResolver): boolean {
 		if (this.tails.has(taskId)) return false;
-		this.tails.set(taskId, { pathAttempts: 0, offset: 0, remainder: Buffer.alloc(0), window: [], resolvePath });
+		this.tails.set(taskId, { pathAttempts: 0, offset: 0, remainder: Buffer.alloc(0), window: [], resolvePath, reading: false });
 		return true;
 	}
 
@@ -139,45 +143,70 @@ export class LiveChildTails {
 	 *
 	 * Re-entrancy: the meter fires this on a 250 ms cadence without awaiting it,
 	 * so a slow read can still be in flight when the next beat arrives. Two
-	 * overlapping ticks would read the same offset (it only advances once an
-	 * awaited read returns), pushing the same lines into the window twice and
-	 * inflating the child rate, and would each add their own byte count onto
-	 * the offset, leaving it past a line boundary. A beat that finds a tick in
-	 * flight is therefore skipped — it returns false without touching any tail —
-	 * rather than queued: awaiting the pending tick and then re-reading would
-	 * stack one read burst per slow disk, while a skip loses nothing, because
-	 * the offset only advances on completed reads, so the next beat still sees
-	 * every byte this one skipped, and the pending tick reports (and repaints) on
-	 * its own when it lands.
+	 * overlapping reads of one child would read the same offset (it only
+	 * advances once an awaited read returns), pushing the same lines into the
+	 * window twice and inflating the child rate, and would each add their own
+	 * byte count onto the offset, leaving it past a line boundary.
+	 *
+	 * The guard is therefore per child, never per instance: a beat skips exactly
+	 * the children whose previous read is still in flight and reads the rest. A
+	 * read that never settles — a hung FUSE/NFS-style handle — consequently
+	 * holds up only its own child; every other child, including one tracked
+	 * after it, keeps reading on the next beat, and untracking or clearing the
+	 * stalled child drops the tail and with it the stall. A read is also skipped,
+	 * never queued: awaiting the pending one and re-reading would stack a read
+	 * burst per slow disk, while a skip loses nothing, because the offset only
+	 * advances on completed reads, so the next beat still sees every byte this
+	 * one skipped, and the pending read reports (and repaints) on its own when it
+	 * lands. Each read reports into its child's tail, and a read that lands after
+	 * that child was untracked, cleared or re-tracked no longer finds its tail
+	 * tracked: it is discarded, so a stale line can never reach a window and an
+	 * offset can never advance twice.
 	 */
 	async tick(): Promise<boolean> {
-		if (this.ticking) return false;
-		this.ticking = true;
-		try {
-			let changed = false;
-			for (const [taskId, tail] of [...this.tails]) {
-				try {
-					changed = (await this.tickOne(taskId, tail)) || changed;
-				} catch {
-					// A vanished or unreadable file resets the child's window; its
-					// rate simply stops contributing until new lines arrive.
-					tail.offset = 0;
-					tail.remainder = Buffer.alloc(0);
-					tail.window = [];
-				}
+		let changed = false;
+		for (const [taskId, tail] of [...this.tails]) {
+			// This child is still reading: skip it alone, never the whole beat.
+			if (tail.reading) continue;
+			tail.reading = true;
+			try {
+				if (await this.tickOne(taskId, tail)) changed = true;
+			} catch {
+				// A vanished or unreadable file resets the child's window; its rate
+				// simply stops contributing until new lines arrive.
+				this.resetTail(tail);
+			} finally {
+				// Cleared on every path this run can reach, a thrown read included,
+				// so the child reads again on the next beat. A read that never
+				// settles never reaches this point, and does not need to: the only
+				// thing waiting on it is this child.
+				tail.reading = false;
 			}
-			return changed;
-		} finally {
-			// Cleared on every path, including a thrown read, so one bad beat can
-			// never wedge the line's child rate for good.
-			this.ticking = false;
 		}
+		return changed;
+	}
+
+	/** Drop a tail's decoded state, keeping its path and read attempts. */
+	private resetTail(tail: TailState): void {
+		tail.offset = 0;
+		tail.remainder = Buffer.alloc(0);
+		tail.window = [];
+	}
+
+	/**
+	 * True while this read still belongs to a tracked child. Untracking,
+	 * clearing or re-tracking a child replaces or removes its tail, so a read
+	 * that lands afterwards can tell that its result is no longer wanted.
+	 */
+	private isTracked(taskId: string, tail: TailState): boolean {
+		return this.tails.get(taskId) === tail;
 	}
 
 	private async tickOne(taskId: string, tail: TailState): Promise<boolean> {
 		if (tail.path === undefined) {
 			tail.pathAttempts += 1;
 			const path = await tail.resolvePath();
+			if (!this.isTracked(taskId, tail)) return false;
 			if (typeof path !== "string" || path.length === 0) {
 				// Bounded retries: the launch record should gain its sessionPath
 				// within moments; a child that never resolves degrades off.
@@ -185,20 +214,19 @@ export class LiveChildTails {
 				return false;
 			}
 			tail.path = path;
-			tail.offset = 0;
-			tail.remainder = Buffer.alloc(0);
-			tail.window = [];
+			this.resetTail(tail);
 		}
 		const handle = await this.openFile(tail.path);
 		try {
 			const stat = await handle.stat();
+			// Checked after every await: a read that outlived its child must not
+			// touch the tail it was reading.
+			if (!this.isTracked(taskId, tail)) return false;
 			const size = stat.size;
 			if (size < tail.offset || (size <= tail.offset && tail.mtimeMs !== undefined && stat.mtimeMs !== tail.mtimeMs)) {
 				// Truncated, or truncated and rewritten at the same size: start
 				// over instead of reading garbage or missing the rewrite.
-				tail.offset = 0;
-				tail.remainder = Buffer.alloc(0);
-				tail.window = [];
+				this.resetTail(tail);
 			}
 			tail.mtimeMs = stat.mtimeMs;
 			const length = Math.min(size - tail.offset, MAX_READ_BYTES);
@@ -208,6 +236,7 @@ export class LiveChildTails {
 			// length: a short read would otherwise skip bytes and desync every
 			// later line at an arbitrary offset.
 			const { bytesRead } = await handle.read(buffer, 0, length, tail.offset);
+			if (!this.isTracked(taskId, tail)) return false;
 			if (bytesRead <= 0) return false;
 			tail.offset += bytesRead;
 			let changed = false;

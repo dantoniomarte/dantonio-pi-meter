@@ -218,6 +218,162 @@ test("a failed read does not leave the in-flight guard latched", async () => {
 	}
 });
 
+test("a read that never settles stalls only its own child", async () => {
+	const { dir: stalledDir, path: stalledPath } = tempSession();
+	const { dir: freshDir, path: freshPath } = tempSession();
+	try {
+		appendFileSync(stalledPath, assistantLine(100, 2_000) + "\n", "utf8");
+		appendFileSync(freshPath, assistantLine(300, 1_000) + "\n", "utf8");
+		let release!: () => void;
+		const hung = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let readEntered!: () => void;
+		const entered = new Promise<void>((resolve) => {
+			readEntered = resolve;
+		});
+		let stalledReads = 0;
+		const tails = new LiveChildTails({
+			openFile: async (file) => {
+				const handle = await open(file, "r");
+				if (file !== stalledPath) return handle;
+				return {
+					stat: () => handle.stat(),
+					read: async (buffer, offset, length, position) => {
+						stalledReads += 1;
+						readEntered();
+						// A hung FUSE/NFS-style handle: this read never settles, so the
+						// tick that owns it never returns on its own.
+						await hung;
+						return handle.read(buffer, offset, length, position);
+					},
+					close: () => handle.close(),
+				};
+			},
+		});
+		tails.track("stalled", async () => stalledPath);
+		tails.track("fresh", async () => freshPath);
+		const stalledTick = tails.tick();
+		await entered; // the stalled child's read is provably in flight
+		// The meter keeps its 250 ms beat going: the next one must still read
+		// every child that is not the one holding a stuck handle.
+		assert.equal(await tails.tick(), true, "the next beat reads the other child");
+		assert.equal(tails.rate(), 300, "the rate counts the readable child alone");
+		assert.equal(stalledReads, 1, "the stalled child is never read twice");
+		release(); // the slow read lands; the child is still tracked, so it counts
+		assert.equal(await stalledTick, true, "the slow read reports its own line");
+		// 400 tokens over 3 s: the slow line entered the window exactly once, and
+		// the readable child's line was never counted by two overlapping runs.
+		assert.equal(Math.round(tails.rate()!), 133);
+	} finally {
+		rmSync(stalledDir, { recursive: true, force: true });
+		rmSync(freshDir, { recursive: true, force: true });
+	}
+});
+
+test("untracking a child whose read never settles frees the next beat", async () => {
+	const { dir: stalledDir, path: stalledPath } = tempSession();
+	const { dir: freshDir, path: freshPath } = tempSession();
+	try {
+		appendFileSync(stalledPath, assistantLine(100, 2_000) + "\n", "utf8");
+		appendFileSync(freshPath, assistantLine(300, 1_000) + "\n", "utf8");
+		let release!: () => void;
+		const hung = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let readEntered!: () => void;
+		const entered = new Promise<void>((resolve) => {
+			readEntered = resolve;
+		});
+		let stalledReads = 0;
+		const tails = new LiveChildTails({
+			openFile: async (file) => {
+				const handle = await open(file, "r");
+				if (file !== stalledPath) return handle;
+				return {
+					stat: () => handle.stat(),
+					read: async (buffer, offset, length, position) => {
+						stalledReads += 1;
+						readEntered();
+						await hung;
+						return handle.read(buffer, offset, length, position);
+					},
+					close: () => handle.close(),
+				};
+			},
+		});
+		tails.track("stalled", async () => stalledPath);
+		const stalledTick = tails.tick();
+		await entered; // the stalled child's read is provably in flight
+		// The child ends while its handle is stuck: dropping it must release the
+		// line, so the child tracked after it is read on the very next beat.
+		tails.untrack("stalled");
+		tails.track("fresh", async () => freshPath);
+		assert.equal(await tails.tick(), true, "the next beat reads the newly tracked child");
+		assert.equal(tails.rate(), 300, "the rate reflects the new child alone");
+		assert.equal(stalledReads, 1, "the dropped child is never read again");
+		release();
+		assert.equal(await stalledTick, false, "the abandoned beat counts nothing");
+		assert.equal(tails.rate(), 300, "and it cannot change the rate when it lands");
+	} finally {
+		rmSync(stalledDir, { recursive: true, force: true });
+		rmSync(freshDir, { recursive: true, force: true });
+	}
+});
+
+test("a read that settles after its child was re-tracked changes nothing", async () => {
+	const { dir, path } = tempSession();
+	try {
+		appendFileSync(path, assistantLine(100, 2_000) + "\n", "utf8");
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let readEntered!: () => void;
+		const entered = new Promise<void>((resolve) => {
+			readEntered = resolve;
+		});
+		let reads = 0;
+		const tails = new LiveChildTails({
+			openFile: async (file) => {
+				const handle = await open(file, "r");
+				return {
+					stat: () => handle.stat(),
+					read: async (buffer, offset, length, position) => {
+						reads += 1;
+						// Hold the first read, so a beat can run while it is in flight.
+						if (reads === 1) {
+							readEntered();
+							await gate;
+						}
+						return handle.read(buffer, offset, length, position);
+					},
+					close: () => handle.close(),
+				};
+			},
+		});
+		tails.track("t1", async () => path);
+		const stalled = tails.tick();
+		await entered;
+		// Re-track: the held read now belongs to a tail nobody holds, and the
+		// child starts over from offset 0.
+		tails.untrack("t1");
+		tails.track("t1", async () => path);
+		assert.equal(await tails.tick(), true, "the fresh tail reads the file from the start");
+		assert.equal(tails.rate(), 50, "the line is counted once: 100 tokens / 2 s");
+		release(); // the abandoned read finally lands
+		assert.equal(await stalled, false, "the abandoned beat counts nothing");
+		assert.equal(tails.rate(), 50, "the late read does not push its line again");
+		// The offset advanced once, from the fresh tail's read: a line appended
+		// now is counted exactly once, so no byte was skipped or read twice.
+		appendFileSync(path, assistantLine(50, 1_000) + "\n", "utf8");
+		assert.equal(await tails.tick(), true);
+		assert.equal(tails.rate(), 50); // 150 tokens / 3 s
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // --- window, aggregation, lifecycle -------------------------------------------
 
 test("the rate window keeps only the last five timed messages", async () => {
