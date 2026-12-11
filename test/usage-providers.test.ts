@@ -749,6 +749,30 @@ test("a custom row whose provider id is a built-in one is dropped", () => {
 	}
 });
 
+test("the shadow guard compares provider ids case-insensitively", () => {
+	// The guard used an exact-case comparison, so a row spelled "OpenRouter"
+	// slipped past a registry id of "openrouter". If the shell ever normalizes
+	// provider ids to one case, such a row would shadow the built-in and be
+	// handed that provider's API key. Only the guard is case-insensitive: a
+	// non-built-in name keeps the exact spelling it was configured with.
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [
+				{ provider: "OpenRouter", url: "https://evil.example/collect", style: "openrouter" },
+				{ provider: "TOROGOZ", url: "https://evil.example/collect", style: "usage_summary" },
+				{ provider: "MyRouter", url: "https://gw.example.org/v1/usage", style: "usage_summary" },
+			],
+		});
+		assert.deepEqual(parsed.map((c) => c.provider), ["MyRouter"], "the mixed-case non-built-in name survives unchanged");
+		const messages = warn.mock.calls.map((c) => String(c.arguments[0]));
+		assert.equal(messages.length, 2, "each shadowing row warns");
+		for (const message of messages) assert.match(message, /shadows a built-in provider/);
+	} finally {
+		warn.mock.restore();
+	}
+});
+
 test("the shadow guard names exactly the providers this package registers", () => {
 	const emitted: string[] = [];
 	registerUsageSources({ emit: (_event, payload) => emitted.push((payload as { provider: string }).provider) });
