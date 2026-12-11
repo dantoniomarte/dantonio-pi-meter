@@ -13,13 +13,16 @@
  *    `output > 0` rule already excludes them — no special-casing.
  *
  * All reads are best-effort: any missing or malformed input degrades to "no
- * timing" and the child still counts its relay-reported tokens.
+ * timing" and the child still counts its relay-reported tokens. The session
+ * JSONL is read under a cap: it is stat'ed first, skipped when it is not a
+ * regular file or larger than the shared read cap, and then read no further
+ * than its stat'ed size. The task record is the host's own small join file.
  */
 
-import { readFile, stat } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseTimedLine } from "./child-live.ts";
+import { MAX_READ_BYTES, parseTimedLine } from "./child-live.ts";
 import type { ChildTiming } from "./state.ts";
 
 export type { ChildTiming };
@@ -78,17 +81,53 @@ async function readTaskSessionPath(agentHome: string, taskId: string): Promise<s
 }
 
 /**
+ * Read at most `size` bytes from the start of a file and decode them as UTF-8.
+ * The stat'ed size bounds the buffer, so a child still writing after the stat
+ * cannot make this read more than the cap already allowed.
+ */
+async function readBoundedText(path: string, size: number): Promise<string> {
+	const handle = await open(path, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(size);
+		let read = 0;
+		while (read < size) {
+			const { bytesRead } = await handle.read(buffer, read, size - read, read);
+			if (bytesRead <= 0) break;
+			read += bytesRead;
+		}
+		return buffer.subarray(0, read).toString("utf8");
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
  * Read one settled child's generation timing by joining its task record with
  * its session JSONL. Returns undefined when the record, the session file, or
  * the timing itself is missing — an untimed child, never a guess. Unsafe task
- * ids never touch the filesystem.
+ * ids never touch the filesystem, and a `sessionPath` that is not a regular
+ * file (or is larger than the shared read cap) is skipped unread instead of
+ * buffered whole.
  */
 export async function readChildTiming(agentHome: string, taskId: string): Promise<ChildTiming | undefined> {
 	const sessionPath = await readTaskSessionPath(agentHome, taskId);
 	if (typeof sessionPath !== "string") return undefined;
+	let size: number;
+	try {
+		const info = await stat(sessionPath);
+		// A directory, socket or device named by a malformed record is skipped
+		// instead of opened: a fifo would block the reader, not fail it.
+		if (!info.isFile()) return undefined;
+		size = info.size;
+	} catch {
+		return undefined;
+	}
+	// Above the cap the file is not a session log this extension can honestly
+	// join: no timing beats buffering megabytes to find a few assistant lines.
+	if (size > MAX_READ_BYTES) return undefined;
 	let text: string;
 	try {
-		text = await readFile(sessionPath, "utf8");
+		text = await readBoundedText(sessionPath, size);
 	} catch {
 		return undefined;
 	}

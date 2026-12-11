@@ -1,6 +1,6 @@
 {
   "name": "dantonio-pi-meter",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "One subtle line above the Pi editor: session token totals (orchestrator + settled subagents), live/session tokens per second including subagents, and subscription usage sources for the alt+u panel (torogoz, OpenCode Go, OpenRouter, custom).",
   "type": "module",
   "license": "MIT",
@@ -35,7 +35,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck && node --experimental-strip-types --test test/*.test.ts"
+    "test": "npm run typecheck && node --experimental-strip-types --test test/*.test.ts",
+    "prepublishOnly": "npm test"
   },
   "engines": {
     "node": ">=22.13"

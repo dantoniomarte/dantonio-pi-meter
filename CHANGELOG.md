@@ -2,6 +2,34 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.0] - 2026-12-09
+
+Audit remediation (Gitea issues #11-#16): security hardening, meter correctness and lifecycle fixes from the second 2026-12-09 audit.
+
+### Added
+- Wiring tests for the persisted child snapshot, the revocation tombstone and the settings-to-usage-source bridge, plus behavioural assertions replacing the tautological ones in the meter and child-session suites.
+- Repository gates: `.gitignore`, a CI workflow that runs the full suite, and a `prepublishOnly` check, so a release cannot ship without the typecheck and the tests.
+
+### Changed
+- Subscription usage fetches are hardened: a redirect is a hard error (a 3xx must never replay the API key to another host or down to plaintext http), the keyed response is never cached, each attempt is abandoned after ten seconds, a body above 1 MiB is discarded unread, and every attempt declares `Accept: application/json` so an HTML error page is never parsed as a usage payload.
+- Dropped `usageProviders` diagnostics name the provider through `safeLabel`, so a settings file cannot inject control characters into the console.
+- `allowInsecure` is honored only for anchored private literals: 127.0.0.0/8, RFC 1918, IPv6 loopback and unique-local. Link-local (169.254.0.0/16, where cloud metadata answers) and CGNAT (100.64.0.0/10) addresses are rejected, and a hostname is never resolved through DNS.
+- A `usageProviders` row whose `provider` is a built-in id (`openrouter`, `torogoz`, `opencode`) is dropped with a diagnostic: the id is how the shell resolves that provider's API key, so a merged project settings row could redirect it to its own URL.
+- A child tail skips a tick whose previous read is still in flight, and the guard is scoped per child: a read that never settles stalls only its own tail instead of every one, and a read that lands after its child was untracked, cleared or re-tracked is discarded instead of pushing a stale line or advancing the offset twice.
+- A settled child whose tokens are unchanged but whose decode timing has just been resolved now reports a change, so the timing is persisted and repainted instead of living only in memory until resume.
+- Branch summaries fold live through `session_tree`, like a compaction, instead of only on reload.
+- Settle-time and backfill disk joins capture a per-session epoch and discard their result once a `session_start` moved it, so a child from the previous session is neither folded into nor persisted to the new one; a re-fired `session_start` also stops the tick and clears tracked tails.
+- Child session reads are bounded: the session file is stat-gated (non-regular or oversized files are skipped), at most 8 MiB is read, a live tail attaches inside the last 64 KiB instead of re-reading a long child's whole history, and the restored-child backfill runs through a pool of four instead of an unbounded `Promise.all`.
+- All three usage translators derive their window length from one shared helper.
+- Code hygiene: the compact formatter moved out of the status-line module into the shared usage module, host events are typed with the package's exported event types, custom entries fold through one helper and one shared field tuple, and the write-only `subagentMs` aggregate is gone.
+
+### Fixed
+- Torogoz quota windows clamp into 0-100%, so an over-limit row saturates the meter instead of overshooting it.
+- The torogoz plan line rounds a fractional `window_days` value instead of printing `7.4d`.
+- OpenRouter plan totals saturate at 1e15 credits, so a broken payload renders a bounded amount instead of `$1e+308` or `$Infinity`.
+- A custom provider row answers its configured provider id instead of the reused mapper's built-in one, and only renames a plan line the mapper itself prefixed with that built-in name.
+- A response that streamed text and then ended without reported output no longer adds its generation time with zero tokens, so an aborted turn stops biasing the session average down.
+
 ## [0.6.1] - 2026-12-09
 
 Advisory follow-ups from the native review of the usage hardening (receipt of commit 3f65743).
@@ -40,7 +68,7 @@ Audit remediation (Gitea issues #3-#10): every finding of the 2026-12-09 audit, 
 
 ### Added
 - Strict `tsc --noEmit` typecheck gate wired into `npm test` (#8).
-- `test/meter-wiring.test.ts`: 9 wiring tests covering handler registration, the `message_end` tick lifecycle, per-fold failure independence, and session-state reset (#3, #8).
+- `test/meter-wiring.test.ts`: 12 wiring tests covering handler registration, the `message_end` tick lifecycle, per-fold failure independence, and session-state reset (#3, #8).
 
 ## [0.5.1] - 2026-11-24
 

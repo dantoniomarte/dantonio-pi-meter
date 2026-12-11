@@ -13,7 +13,7 @@
  * assistant message `durationMs`, joined through the task record's
  * `sessionPath`); children without readable timing contribute tokens but not
  * time. Subagent events also carry task wall time (launchedAt -> settledAt),
- * kept as a persisted aggregate for bookkeeping; the line renders only the
+ * kept per task and persisted as that task's window; the line renders only the
  * settled-task count, never a task-throughput rate.
  *
  * Field semantics follow pi's canonical usage split (see /session-info):
@@ -22,7 +22,7 @@
  * `input + cacheRead + cacheWrite`; the renderer shows that volume as `in`.
  */
 
-import { addUsage, emptyUsage, sumUsage, type Usage } from "./format.ts";
+import { USAGE_FIELDS, addUsage, emptyUsage, sumUsage, type Usage } from "./format.ts";
 
 /** Entry shapes foldEntries understands; everything else is ignored. */
 interface LooseEntry {
@@ -36,7 +36,7 @@ export const AVG_TIMING_TYPE = "dantonio-pi-meter:avg-timing/v1";
 
 /** Cumulative parent timing the session average needs to survive resume. */
 export interface GenerationTiming {
-	/** Accumulated parent generation time, ms. Excludes the live response. */
+	/** Accumulated generation time of output-bearing responses, ms. Excludes the live response. */
 	generationMs: number;
 	/** Output tokens of responses whose generation time is in generationMs. */
 	timedOutput: number;
@@ -85,8 +85,6 @@ export interface MeterState {
 	children: Map<string, Usage>;
 	/** One settled wall-time window (ms) per subagent task, keyed by task id. */
 	childrenMs: Map<string, number>;
-	/** Sum of settled subagent wall time, ms. Tracks childrenMs. */
-	subagentMs: number;
 	/** One settled decode-timing snapshot per subagent task, keyed by task id. */
 	childrenTiming: Map<string, ChildTiming>;
 	/** Sum of settled child generation time, ms. Tracks childrenTiming. */
@@ -131,7 +129,6 @@ export function createState(): MeterState {
 		childrenTiming: new Map(),
 		childTimingMs: 0,
 		childTimedOutput: 0,
-		subagentMs: 0,
 		subagents: 0,
 		liveChars: 0,
 		generationMs: 0,
@@ -145,7 +142,6 @@ export function resetState(state: MeterState): void {
 	state.children.clear();
 	state.childrenMs.clear();
 	state.childrenTiming.clear();
-	state.subagentMs = 0;
 	state.childTimingMs = 0;
 	state.childTimedOutput = 0;
 	state.subagents = 0;
@@ -163,9 +159,13 @@ export function noteDelta(state: MeterState, chars: number, now: number): void {
 
 export function endParentResponse(state: MeterState, usage: Partial<Usage> | undefined, now: number): void {
 	if (usage) addUsage(state.parent, usage);
-	if (state.liveStartedAt !== undefined) {
+	const output = usage?.output !== undefined && usage.output > 0 ? usage.output : 0;
+	// Only an output-bearing response measures generation time: an aborted or
+	// output-less turn would add wall time with zero tokens, biasing the
+	// session average down (and that bias is persisted).
+	if (state.liveStartedAt !== undefined && output > 0) {
 		state.generationMs += Math.max(0, now - state.liveStartedAt);
-		state.timedOutput += usage?.output && usage.output > 0 ? usage.output : 0;
+		state.timedOutput += output;
 	}
 	state.liveChars = 0;
 	state.liveStartedAt = undefined;
@@ -211,7 +211,7 @@ function reported(responses: unknown, field: string): number {
 }
 
 function sameUsage(a: Usage | undefined, b: Usage): boolean {
-	return a !== undefined && a.input === b.input && a.output === b.output && a.cacheRead === b.cacheRead && a.cacheWrite === b.cacheWrite;
+	return a !== undefined && USAGE_FIELDS.every((field) => a[field] === b[field]);
 }
 
 /**
@@ -219,7 +219,8 @@ function sameUsage(a: Usage | undefined, b: Usage): boolean {
  * snapshot for its task, so a repeated task id replaces the stored snapshot
  * and its wall-time window (identical re-delivery is a no-op). Wall time is
  * settledAt - launchedAt, both provided by the caller in ms; a degenerate or
- * absent window replaces any stored one. Returns true when totals changed.
+ * absent window replaces any stored one. Returns true when the stored tokens
+ * or decode timing changed.
  */
 export function noteChild(state: MeterState, event: unknown, settledAt?: number, launchedAt?: number, timing?: ChildTiming): boolean {
 	if (!event || typeof event !== "object") return false;
@@ -227,7 +228,7 @@ export function noteChild(state: MeterState, event: unknown, settledAt?: number,
 	if (typeof candidate.taskId !== "string" || candidate.taskId.length === 0) return false;
 	const usage: Partial<Usage> = {};
 	let any = false;
-	for (const field of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+	for (const field of USAGE_FIELDS) {
 		const value = reported(candidate.responses, field);
 		if (value > 0) {
 			usage[field] = value;
@@ -249,8 +250,8 @@ export function noteChild(state: MeterState, event: unknown, settledAt?: number,
  * no-op) no matter which path delivered it. `wallMs <= 0` means unknown: a
  * degenerate or absent window replaces any stored one. Same for the decode
  * timing: absent or degenerate timing replaces any stored one, so an untimed
- * re-delivery never stacks with an older timing. Returns true when totals
- * changed.
+ * re-delivery never stacks with an older timing. Returns true when the stored
+ * tokens or decode timing changed.
  */
 function setChild(state: MeterState, taskId: string, usage: Partial<Usage>, rawWallMs: number, timing?: ChildTiming): boolean {
 	const wallMs = sanitizeWall(rawWallMs);
@@ -260,19 +261,20 @@ function setChild(state: MeterState, taskId: string, usage: Partial<Usage>, rawW
 		cacheRead: usage.cacheRead ?? 0,
 		cacheWrite: usage.cacheWrite ?? 0,
 	};
-	const previousMs = state.childrenMs.get(taskId);
-	if (wallMs > 0) {
-		state.childrenMs.set(taskId, wallMs);
-		state.subagentMs += wallMs - (previousMs ?? 0);
-	} else if (previousMs !== undefined) {
-		state.childrenMs.delete(taskId);
-		state.subagentMs -= previousMs;
+	// One window per task, replaced rather than accumulated: an unknown window
+	// clears the stored one.
+	if (wallMs > 0) state.childrenMs.set(taskId, wallMs);
+	else state.childrenMs.delete(taskId);
+	const timingChanged = applyChildTiming(state, taskId, timing);
+	const usageChanged = !sameUsage(state.children.get(taskId), snapshot);
+	if (usageChanged) {
+		if (!state.children.has(taskId)) state.subagents += 1;
+		state.children.set(taskId, snapshot);
 	}
-	applyChildTiming(state, taskId, timing);
-	if (sameUsage(state.children.get(taskId), snapshot)) return false;
-	if (!state.children.has(taskId)) state.subagents += 1;
-	state.children.set(taskId, snapshot);
-	return true;
+	// A timing-only change is still a real change: the caller keys persistence
+	// and repaint off this boolean, so it must not fold a newly resolved timing
+	// into the in-memory average without ever persisting it.
+	return timingChanged || usageChanged;
 }
 
 /**
@@ -320,7 +322,7 @@ export function applyChildSnapshot(state: MeterState, data: unknown): boolean {
 	if (candidate.revoked === true) return dropChild(state, candidate.taskId);
 	const usage: Partial<Usage> = {};
 	let any = false;
-	for (const field of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+	for (const field of USAGE_FIELDS) {
 		const value = candidate[field];
 		if (typeof value === "number" && Number.isFinite(value) && value > 0) {
 			usage[field] = value;
@@ -347,10 +349,30 @@ function validSnapshotPayload(data: unknown): data is ChildSnapshotData {
 	const candidate = data as ChildSnapshotData;
 	if (typeof candidate.taskId !== "string" || candidate.taskId.length === 0) return false;
 	if (candidate.revoked === true) return true;
-	return (["input", "output", "cacheRead", "cacheWrite"] as const).some((field) => {
+	return USAGE_FIELDS.some((field) => {
 		const value = candidate[field];
 		return typeof value === "number" && Number.isFinite(value) && value > 0;
 	});
+}
+
+/**
+ * Walk one session's custom entries of a given customType, handing each entry's
+ * `data` to the visitor. Every other entry — another type, another extension's
+ * customType, a malformed value — is skipped, so a fold only ever sees the
+ * stream it owns.
+ */
+function forEachCustomEntry(
+	entries: readonly unknown[] | undefined,
+	customType: string,
+	visit: (data: unknown) => void,
+): void {
+	if (!Array.isArray(entries)) return;
+	for (const entry of entries) {
+		if (!entry || typeof entry !== "object") continue;
+		const candidate = entry as { type?: string; customType?: string; data?: unknown };
+		if (candidate.type !== "custom" || candidate.customType !== customType) continue;
+		visit(candidate.data);
+	}
 }
 
 /**
@@ -360,27 +382,18 @@ function validSnapshotPayload(data: unknown): data is ChildSnapshotData {
  * applied. Later entries win, mirroring bus re-delivery.
  */
 export function foldChildEntries(state: MeterState, entries: readonly unknown[] | undefined): number {
-	if (!Array.isArray(entries)) return 0;
 	let folded = 0;
-	for (const entry of entries) {
-		if (!entry || typeof entry !== "object") continue;
-		const candidate = entry as { type?: string; customType?: string; data?: unknown };
-		if (candidate.type !== "custom" || candidate.customType !== CHILD_SNAPSHOT_TYPE) continue;
-		if (validSnapshotPayload(candidate.data)) {
-			applyChildSnapshot(state, candidate.data);
-			folded += 1;
-		}
-	}
+	forEachCustomEntry(entries, CHILD_SNAPSHOT_TYPE, (data) => {
+		if (!validSnapshotPayload(data)) return;
+		applyChildSnapshot(state, data);
+		folded += 1;
+	});
 	return folded;
 }
 
 /** Drop one subagent task's tokens, wall time, and decode timing after a revocation. Returns true if it was stored. */
 export function dropChild(state: MeterState, taskId: string): boolean {
-	const wallMs = state.childrenMs.get(taskId);
-	if (wallMs !== undefined) {
-		state.childrenMs.delete(taskId);
-		state.subagentMs -= wallMs;
-	}
+	state.childrenMs.delete(taskId);
 	applyChildTiming(state, taskId);
 	if (!state.children.delete(taskId)) return false;
 	state.subagents -= 1;
@@ -389,8 +402,10 @@ export function dropChild(state: MeterState, taskId: string): boolean {
 
 /**
  * Persist the cumulative parent timing so a resumed session rebuilds the same
- * session average instead of restarting it from zero. Callers append this
- * after every timed parent response; the payload replaces on fold.
+ * session average instead of restarting it from zero. The payload is a
+ * cumulative snapshot, so callers append it on a cadence (one entry per ten
+ * timed responses) and flush a final entry on shutdown rather than writing
+ * after every response; it replaces on fold.
  * Returns true when an entry was appended.
  */
 export function persistTiming(state: MeterState, appendEntry: (customType: string, data?: unknown) => void): boolean {
@@ -410,24 +425,20 @@ export function persistTiming(state: MeterState, appendEntry: (customType: strin
  * Returns the number of valid payloads applied.
  */
 export function foldTimingEntries(state: MeterState, entries: readonly unknown[] | undefined): number {
-	if (!Array.isArray(entries)) return 0;
 	let folded = 0;
-	for (const entry of entries) {
-		if (!entry || typeof entry !== "object") continue;
-		const candidate = entry as { type?: string; customType?: string; data?: unknown };
-		if (candidate.type !== "custom" || candidate.customType !== AVG_TIMING_TYPE) continue;
-		const data = candidate.data as Partial<GenerationTiming> | undefined;
-		const generationMs = typeof data?.generationMs === "number" && Number.isFinite(data.generationMs) && data.generationMs >= 0
-			? data.generationMs
+	forEachCustomEntry(entries, AVG_TIMING_TYPE, (data) => {
+		const candidate = data as Partial<GenerationTiming> | undefined;
+		const generationMs = typeof candidate?.generationMs === "number" && Number.isFinite(candidate.generationMs) && candidate.generationMs >= 0
+			? candidate.generationMs
 			: undefined;
-		const timedOutput = typeof data?.timedOutput === "number" && Number.isFinite(data.timedOutput) && data.timedOutput >= 0
-			? data.timedOutput
+		const timedOutput = typeof candidate?.timedOutput === "number" && Number.isFinite(candidate.timedOutput) && candidate.timedOutput >= 0
+			? candidate.timedOutput
 			: undefined;
-		if (generationMs === undefined || timedOutput === undefined) continue;
+		if (generationMs === undefined || timedOutput === undefined) return;
 		state.generationMs = generationMs;
 		state.timedOutput = timedOutput;
 		folded += 1;
-	}
+	});
 	return folded;
 }
 

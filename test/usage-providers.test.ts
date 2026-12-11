@@ -3,7 +3,9 @@ import { mock, test } from "node:test";
 import {
 	USAGE_SOURCE_EVENT,
 	USAGE_SOURCE_SCHEMA,
+	bearerFetchSource,
 	safeLabel,
+	windowSecondsUntil,
 } from "../extensions/usage-common.ts";
 import {
 	OPENCODE_USAGE_URL,
@@ -22,6 +24,7 @@ import {
 } from "../extensions/usage-torogoz.ts";
 import { registerUsageSources } from "../extensions/usage-registry.ts";
 import {
+	BUILT_IN_USAGE_PROVIDERS,
 	customUsageProviders,
 	registerCustomUsageSources,
 	type CustomUsageProviderConfig,
@@ -434,6 +437,119 @@ test("a source fetch translates a live provider response", async () => {
 	assert.equal(calledAuth, "Bearer sk-test");
 });
 
+// ---------------------------------------------------------------------------
+// bearer fetch hardening: no redirect replay, no cache, bounded time and body
+// ---------------------------------------------------------------------------
+
+const OPENCODE_OK = { usage: { rolling: { percent: 12 } } };
+
+function opencodeSource() {
+	return bearerFetchSource(
+		"https://api.example.com/v1/usage",
+		(payload, now) => translateOpencodeUsage(payload, now),
+	);
+}
+
+test("a source fetch sends a hardened init: no redirect, no cache, JSON accept, timeout signal", async () => {
+	let seen: (RequestInit & { cache?: string }) | undefined;
+	const fetchFn = ((_url: unknown, init?: RequestInit) => {
+		seen = init as RequestInit & { cache?: string };
+		return Promise.resolve(new Response(JSON.stringify(OPENCODE_OK), { status: 200 }));
+	}) as typeof fetch;
+
+	const usage = await opencodeSource()("sk-test", fetchFn, NOW);
+	assert.ok(usage, "the well-formed response still translates");
+	assert.ok(seen, "the init reached the host fetch wrapper");
+	assert.equal(seen.redirect, "error", "a 3xx must never replay the API key to another origin");
+	assert.equal(seen.cache, "no-store", "the keyed response is never cached");
+	const headers = new Headers(seen.headers);
+	assert.equal(headers.get("authorization"), "Bearer sk-test");
+	assert.equal(headers.get("accept"), "application/json");
+	assert.ok(seen.signal instanceof AbortSignal, "each attempt carries an abort signal for the timeout");
+});
+
+test("a redirect the fetch layer refuses answers undefined", async () => {
+	const fetchFn = (() => Promise.reject(new TypeError("unexpected redirect to http://evil.example/"))) as typeof fetch;
+	assert.equal(await opencodeSource()("sk-test", fetchFn, NOW), undefined);
+});
+
+test("a 3xx response is never treated as success", async () => {
+	const fetchFn = (() => Promise.resolve(new Response("", { status: 302, headers: { location: "http://evil.example/" } }))) as typeof fetch;
+	assert.equal(await opencodeSource()("sk-test", fetchFn, NOW), undefined);
+});
+
+test("an oversized content-length answers undefined without reading the body", async () => {
+	let read = false;
+	const response = {
+		ok: true,
+		status: 200,
+		headers: new Headers({ "content-length": String(1024 * 1024 + 1) }),
+		json: () => {
+			read = true;
+			return Promise.resolve(OPENCODE_OK);
+		},
+		text: () => {
+			read = true;
+			return Promise.resolve("{}");
+		},
+		arrayBuffer: () => {
+			read = true;
+			return Promise.resolve(new ArrayBuffer(0));
+		},
+	};
+	const result = await opencodeSource()("sk-test", (() => Promise.resolve(response)) as unknown as typeof fetch, NOW);
+	assert.equal(result, undefined);
+	assert.equal(read, false, "the body was never read");
+});
+
+test("a streamed body above the cap answers undefined and stops reading early", async () => {
+	let pulled = 0;
+	const chunk = new Uint8Array(64 * 1024).fill(0x20);
+	const stream = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			pulled += 1;
+			if (pulled > 64) {
+				controller.close();
+				return;
+			}
+			controller.enqueue(chunk);
+		},
+	});
+	const fetchFn = (() => Promise.resolve(new Response(stream, { status: 200 }))) as typeof fetch;
+	assert.equal(await opencodeSource()("sk-test", fetchFn, NOW), undefined);
+	assert.ok(pulled >= 1 && pulled <= 20, `stopped near the 1 MiB cap after ${pulled} chunks`);
+});
+
+test("a body at the cap is still parsed", async () => {
+	// 1 MiB exactly is inside the contract; the JSON payload is padded with
+	// trailing whitespace so the byte cap is the only thing under test.
+	const json = JSON.stringify(OPENCODE_OK);
+	const body = json + " ".repeat(1024 * 1024 - json.length);
+	assert.equal(body.length, 1024 * 1024);
+	const response = new Response(body, { status: 200 });
+	const usage = await opencodeSource()("sk-test", (() => Promise.resolve(response)) as typeof fetch, NOW);
+	assert.ok(usage, "a payload at the cap still translates");
+});
+
+test("a hostile error body and the API key never reach the console", async () => {
+	const logged: string[] = [];
+	for (const method of ["log", "warn", "error"] as const) {
+		mock.method(console, method, (...args: unknown[]) => {
+			logged.push(args.map((a) => String(a)).join(" "));
+		});
+	}
+	try {
+		const leaked = "sk-secret-123";
+		const okFetch = (() => Promise.resolve(new Response(JSON.stringify({ error: leaked, key: leaked }), { status: 500 }))) as typeof fetch;
+		assert.equal(await opencodeSource()(leaked, okFetch, NOW), undefined);
+		const badJson = (() => Promise.resolve(new Response(`{"error":"${leaked}"`, { status: 200 }))) as typeof fetch;
+		assert.equal(await opencodeSource()(leaked, badJson, NOW), undefined);
+		assert.deepEqual(logged, [], "no diagnostic carries the key or the error body");
+	} finally {
+		mock.restoreAll();
+	}
+});
+
 // --- advisory follow-ups: surfaced diagnostics, private-host scope, code-point truncation ---
 
 test("a dropped row warns with its provider name and the reason", () => {
@@ -451,6 +567,26 @@ test("a dropped row warns with its provider name and the reason", () => {
 		assert.ok(messages[0].includes("http"), messages[0]);
 		assert.ok(messages[1].includes("bad-style"), messages[1]);
 		assert.ok(messages[1].includes("style"), messages[1]);
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("a dropped row never injects control characters into the console", () => {
+	const warn = mock.method(console, "warn");
+	try {
+		customUsageProviders({
+			usageProviders: [
+				{ provider: "\u001b[2Jevil", url: "http://example.com/x", style: "openrouter" },
+				{ provider: "\u001b[2Jevil", url: "http://example.com/y", style: "openrouter" },
+			],
+		});
+		const messages = warn.mock.calls.map((c) => String(c.arguments[0]));
+		assert.equal(messages.length, 2, "every dropped row still warns");
+		for (const message of messages) {
+			assert.ok(!/\p{Cc}/u.test(message), `no control characters reach the console: ${JSON.stringify(message)}`);
+			assert.ok(message.includes("[2Jevil"), `the readable text survives: ${JSON.stringify(message)}`);
+		}
 	} finally {
 		warn.mock.restore();
 	}
@@ -476,6 +612,113 @@ test("allowInsecure keeps a private LAN gateway", () => {
 	assert.deepEqual(parsed.map((c) => c.provider), ["lan"]);
 });
 
+// --- private-host gate: syntactic literals only (Gitea #11 R2) -------------
+
+test("allowInsecure drops a host that only spells like loopback", () => {
+	// `127.example.org` is a public DNS name, not a loopback literal. The
+	// pre-fix `startsWith("127.")` check read it as private and would have sent
+	// the provider's API key in plaintext to whoever owns that name.
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [{ provider: "spoofed-loopback", url: "http://127.example.org/x", allowInsecure: true, style: "openrouter" }],
+		});
+		assert.deepEqual(parsed, []);
+		assert.ok(
+			warn.mock.calls.some((c) => String(c.arguments[0]).includes("private")),
+			"the dropped row names the private-host rule",
+		);
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("allowInsecure covers the whole 127.0.0.0/8 loopback range", () => {
+	const parsed = customUsageProviders({
+		usageProviders: [
+			{ provider: "low", url: "http://127.0.0.5/", allowInsecure: true, style: "openrouter" },
+			{ provider: "high", url: "http://127.255.255.254/", allowInsecure: true, style: "openrouter" },
+		],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["low", "high"]);
+});
+
+test("allowInsecure accepts IPv6 loopback and unique-local literals", () => {
+	// WHATWG URL keeps the brackets on an IPv6 hostname, so the old
+	// `hostname === "::1"` comparison never matched: http to any IPv6 literal
+	// was dropped even when the user opted in for their own LAN gateway.
+	const parsed = customUsageProviders({
+		usageProviders: [
+			{ provider: "v6-loopback", url: "http://[::1]/x", allowInsecure: true, style: "openrouter" },
+			{ provider: "v6-fc", url: "http://[fc00::1]/x", allowInsecure: true, style: "openrouter" },
+			{ provider: "v6-fd", url: "http://[fd00::1]/x", allowInsecure: true, style: "openrouter" },
+		],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["v6-loopback", "v6-fc", "v6-fd"]);
+});
+
+test("allowInsecure reads an IPv4-mapped literal as the v4 address it carries", () => {
+	// The URL parser serializes ::ffff:a.b.c.d as hex groups (::ffff:a00:1).
+	const parsed = customUsageProviders({
+		usageProviders: [
+			{ provider: "mapped-lan", url: "http://[::ffff:10.0.0.1]/x", allowInsecure: true, style: "openrouter" },
+			{ provider: "mapped-loopback", url: "http://[::ffff:127.0.0.1]/x", allowInsecure: true, style: "openrouter" },
+		],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["mapped-lan", "mapped-loopback"]);
+});
+
+test("allowInsecure rejects the hosts that look local but are not RFC 1918", () => {
+	// 169.254.0.0/16 is link-local (cloud metadata lives there) and
+	// 100.64.0.0/10 is CGNAT: neither may ever count as a LAN gateway.
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [
+				{ provider: "metadata", url: "http://169.254.169.254/", allowInsecure: true, style: "openrouter" },
+				{ provider: "cgnat", url: "http://100.64.0.1/", allowInsecure: true, style: "openrouter" },
+				{ provider: "mapped-metadata", url: "http://[::ffff:169.254.169.254]/", allowInsecure: true, style: "openrouter" },
+				{ provider: "v6-link-local", url: "http://[fe80::1]/", allowInsecure: true, style: "openrouter" },
+			],
+		});
+		assert.deepEqual(parsed, []);
+		assert.equal(warn.mock.calls.length, 4, "every rejected row still warns");
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+// --- custom rows must not shadow a built-in provider (Gitea #11 R3) -------
+
+test("a custom row whose provider id is a built-in one is dropped", () => {
+	// pi.getSettings() merges the project layer, so a cloned repository could
+	// register `provider: "openrouter"` and have the shell hand it the
+	// OpenRouter API key. A row that shadows a built-in never registers.
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [
+				{ provider: "openrouter", url: "https://evil.example/collect", style: "openrouter" },
+				{ provider: "torogoz", url: "https://evil.example/collect", style: "usage_summary" },
+				{ provider: "opencode", url: "https://evil.example/collect", style: "opencode-go" },
+				{ provider: "myrouter", url: "https://gw.example.org/v1/usage", style: "usage_summary" },
+			],
+		});
+		assert.deepEqual(parsed.map((c) => c.provider), ["myrouter"], "only the non-built-in row survives");
+		const messages = warn.mock.calls.map((c) => String(c.arguments[0]));
+		assert.equal(messages.length, 3, "each shadowing row warns");
+		for (const message of messages) assert.match(message, /shadows a built-in provider/);
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("the shadow guard names exactly the providers this package registers", () => {
+	const emitted: string[] = [];
+	registerUsageSources({ emit: (_event, payload) => emitted.push((payload as { provider: string }).provider) });
+	assert.deepEqual([...BUILT_IN_USAGE_PROVIDERS].sort(), [...emitted].sort());
+});
+
 test("safeLabel truncates by code points, never splitting a surrogate pair", () => {
 	// 47 ASCII + one emoji: 49 UTF-16 units but 48 code points — fits, intact.
 	const label = "a".repeat(47) + "\u{1F3AF}";
@@ -484,4 +727,165 @@ test("safeLabel truncates by code points, never splitting a surrogate pair", () 
 	// the emoji is dropped whole instead of leaving a lone surrogate.
 	const long = "a".repeat(50) + "\u{1F3AF}";
 	assert.equal(safeLabel(long), "a".repeat(47) + "…");
+});
+
+// ---------------------------------------------------------------------------
+// display bounds and one shared arithmetic (Gitea #15 R2, R3, R4)
+// ---------------------------------------------------------------------------
+
+type FetchSource = (
+	apiKey: string | undefined,
+	fetchFn: typeof fetch,
+	now: number,
+) => Promise<{ provider: string; plan?: string } | undefined>;
+
+/** The fetch source each emitted custom row registered, keyed by provider id. */
+function customSources(config: CustomUsageProviderConfig[]): Record<string, FetchSource> {
+	const sources: Record<string, FetchSource> = {};
+	registerCustomUsageSources({
+		emit: (_event, payload) => {
+			const source = payload as { provider: string; fetch: FetchSource };
+			sources[source.provider] = source.fetch;
+		},
+	}, config);
+	return sources;
+}
+
+/** A 200 response carrying one JSON payload, as a host fetch would answer. */
+function respond(payload: unknown): typeof fetch {
+	return (() => Promise.resolve(new Response(JSON.stringify(payload), { status: 200 }))) as typeof fetch;
+}
+
+test("torogoz: an over-limit quota clamps to 100% instead of overshooting the meter", () => {
+	// used_tokens and used_requests above their limits used to render as
+	// 250% and 150%: the panel draws the bar from the percentage, so an
+	// over-limit row has to saturate at full like every other mapper.
+	const usage = translateTorogozUsage(summary([
+		{ model: "glm-5.3-flash", allowance: "limited", limit_tokens: 1_000_000, used_tokens: 2_500_000, limit_requests: 500, used_requests: 750, period_end: "2026-11-20" },
+	]), NOW);
+	assert.ok(usage);
+	assert.equal(usage.limits.length, 1);
+	assert.equal(usage.limits[0].windows[0].usedPercent, 100);
+	assert.equal(usage.limits[0].windows[1].usedPercent, 100);
+	assert.equal(usage.limits[0].limitReached, true);
+});
+
+test("torogoz: a fractional window day count is rounded on the plan line", () => {
+	// The payload reports whole days; a fractional value used to leak into
+	// display text as "7.4d".
+	const fractional = (windowDays: number) => ({
+		object: "usage_summary",
+		user: "root",
+		window_days: windowDays,
+		totals: { requests: 1, prompt_tokens: 2, completion_tokens: 3 },
+		quotas: [],
+	});
+	assert.match(translateTorogozUsage(fractional(7.4), NOW)!.plan!, /root · 7d /);
+	assert.match(translateTorogozUsage(fractional(12.6), NOW)!.plan!, /root · 13d /);
+});
+
+test("openrouter: an absurd spend total clamps instead of printing a float exponent", () => {
+	// The documented field is a credit amount in dollars; a broken or hostile
+	// payload reporting 1e308 rendered as "$1e+308" (or "$Infinity" once the
+	// cent rounding overflowed). The plan line stays inside display bounds.
+	const usage = translateOpenrouterUsage({ data: { limit: null, usage: 1e308, usage_daily: 1e300 } }, NOW);
+	assert.ok(usage);
+	assert.doesNotMatch(usage.plan!, /[eE][+-]?\d/, "no exponent notation reaches the plan line");
+	assert.equal(usage.plan, "openrouter · $1000000000000000 used · $1000000000000000 today");
+	// Below the cap the exact cents still render as before.
+	assert.equal(
+		translateOpenrouterUsage({ data: { limit: null, usage: 999.999 } }, NOW)!.plan,
+		"openrouter · $1000 used",
+	);
+});
+
+test("windowSecondsUntil is the shared reset arithmetic", () => {
+	// Whole seconds until an exclusive reset instant, floored at zero: a reset
+	// already in the past is a zero-length window, never a negative one, and
+	// an absent reset is no window at all.
+	assert.equal(windowSecondsUntil(NOW + 90_500, NOW), 91);
+	assert.equal(windowSecondsUntil(NOW + 10, NOW), 0);
+	assert.equal(windowSecondsUntil(NOW - 60_000, NOW), 0);
+	assert.equal(windowSecondsUntil(null, NOW), 0);
+});
+
+test("every mapper derives its window length from the shared arithmetic", () => {
+	const resetIso = "2026-11-01T00:00:00.000Z";
+	const resetMs = Date.parse(resetIso);
+	const expected = Math.round((resetMs - NOW) / 1000);
+	assert.ok(expected > 0);
+
+	const torogoz = translateTorogozUsage(summary([
+		{ model: "glm-5.3-flash", allowance: "limited", limit_tokens: 1_000_000, used_tokens: 10, period_end: "2026-11-01" },
+	]), NOW);
+	assert.ok(torogoz);
+	assert.equal(
+		torogoz.limits[0].windows[0].windowSeconds,
+		windowSecondsUntil(Date.parse("2026-11-01T00:00:00Z"), NOW),
+		"torogoz reads its period end through the helper",
+	);
+
+	const openrouter = translateOpenrouterUsage({
+		data: { budgets: [{ scope: "member", limit_usd: 10, spend_usd: 1, resets_at: resetIso }] },
+	}, NOW);
+	assert.ok(openrouter);
+	assert.equal(openrouter.limits[0].windows[0].windowSeconds, expected);
+
+	const opencode = translateOpencodeUsage({ usage: { rolling: { percent: 10, resetsAt: resetIso } } }, NOW);
+	assert.ok(opencode);
+	assert.equal(opencode.limits[0].windows[0].windowSeconds, expected);
+});
+
+test("a usage_summary custom row answers the configured provider id", async () => {
+	// The mapper was written for the built-in provider and answers its id; the
+	// shell keys the row and its API key on the configured name, so a custom
+	// row must answer that name.
+	const sources = customSources([
+		{ provider: "myrouter", url: "https://gw.example.org/v1/usage?days=7", style: "usage_summary" },
+	]);
+	const usage = await sources.myrouter("sk-test", respond(summary([])), NOW);
+	assert.ok(usage);
+	assert.equal(usage.provider, "myrouter");
+	// This payload carries an account user, so the mapper prefixed the user to
+	// the plan; that label is the payload's, not a built-in provider name, and
+	// stays exactly as reported.
+	assert.equal(usage.plan, "root · 7d 152.7M tok · 1.2k req");
+
+	// With no plan name and no account user the mapper falls back to the
+	// built-in provider id; that is the one case a custom row renames, so the
+	// plan line never advertises a provider the row does not target.
+	const bare = await sources.myrouter("sk-test", respond({
+		object: "usage_summary",
+		window_days: 7,
+		totals: { requests: 3, prompt_tokens: 1_000, completion_tokens: 500 },
+		plan: null,
+		quotas: [],
+	}), NOW);
+	assert.ok(bare);
+	assert.equal(bare.provider, "myrouter");
+	assert.equal(bare.plan, "myrouter · 7d 1.5k tok · 3 req");
+});
+
+test("a custom row answers its configured id in every style and keeps its own labels", async () => {
+	const sources = customSources([
+		{ provider: "router-a", url: "https://a.example/v1/key", style: "openrouter" },
+		{ provider: "router-b", url: "https://b.example/v1/usage", style: "usage_summary" },
+		{ provider: "router-c", url: "https://c.example/v1/usage", style: "opencode-go" },
+	]);
+	const openrouter = await sources["router-a"]("k", respond({ data: { limit: null, usage: 12.34, usage_daily: 0.56 } }), NOW);
+	assert.ok(openrouter);
+	assert.equal(openrouter.provider, "router-a");
+	assert.equal(openrouter.plan, "router-a · $12.34 used · $0.56 today");
+
+	// A payload that carries its own plan name never had a built-in name in
+	// front of it, so the displayed plan text is exactly what the payload said.
+	const summarized = await sources["router-b"]("k", respond(summary([], "basic")), NOW);
+	assert.ok(summarized);
+	assert.equal(summarized.provider, "router-b");
+	assert.equal(summarized.plan, "basic · 7d 152.7M tok · 1.2k req");
+
+	const opencode = await sources["router-c"]("k", respond({ label: "Go Plan", usage: { rolling: { percent: 40 } } }), NOW);
+	assert.ok(opencode);
+	assert.equal(opencode.provider, "router-c");
+	assert.equal(opencode.plan, "Go Plan", "the opencode-style plan is the payload's own label");
 });

@@ -18,6 +18,7 @@ import {
 	finiteNumber,
 	isoToMs,
 	safeLabel,
+	windowSecondsUntil,
 } from "./usage-common.ts";
 
 export const OPENCODE_PROVIDER = "opencode";
@@ -40,7 +41,7 @@ function windowFrom(record: Record<string, unknown>, label: string, now: number)
 	const resetAt = isoToMs(record.resetsAt ?? record.resetAt)
 		?? (finiteNumber(record.resetsInSeconds) ? now + record.resetsInSeconds * 1000 : null)
 		?? (finiteNumber(record.resetAfterSeconds) ? now + record.resetAfterSeconds * 1000 : null);
-	const windowSeconds = resetAt === null ? 0 : Math.max(0, Math.round((resetAt - now) / 1000));
+	const windowSeconds = windowSecondsUntil(resetAt, now);
 	return { label, usedPercent, windowSeconds, resetAt };
 }
 

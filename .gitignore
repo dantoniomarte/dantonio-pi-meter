@@ -1,0 +1,11 @@
+# Dependencies
+node_modules/
+
+# CodeGraph index: generated per checkout, never shared
+.codegraph/
+
+# Gentle AI local state
+.atl/
+
+# Editor / OS noise
+.DS_Store

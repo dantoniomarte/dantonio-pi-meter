@@ -17,7 +17,14 @@
  */
 
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	MessageEndEvent,
+	MessageUpdateEvent,
+	SessionCompactEvent,
+	SessionTreeEvent,
+} from "@earendil-works/pi-coding-agent";
 import { addUsage, renderLine } from "./format.ts";
 import { readChildSessionPath, readChildTimingRetried, resolveAgentHome } from "./child-sessions.ts";
 import { LiveChildTails } from "./child-live.ts";
@@ -38,6 +45,7 @@ import {
 	resetState,
 	totals,
 	type ChildSnapshotData,
+	type ChildTiming,
 	type MeterState,
 	setChildTiming,
 } from "./state.ts";
@@ -46,6 +54,11 @@ const WIDGET_KEY = "dantonio-pi-meter";
 const TICK_MS = 250;
 /** Timing entries ride a cadence: one per TIMING_PERSIST_CADENCE timed responses, always flushed on shutdown. */
 const TIMING_PERSIST_CADENCE = 10;
+/** Backfilled child reads in flight at once; each one opens a session file. */
+const BACKFILL_CONCURRENCY = 4;
+
+/** One child's decode-timing read: the backfill's only I/O, injectable for tests. */
+export type ChildTimingReader = (taskId: string) => Promise<ChildTiming | undefined>;
 
 /**
  * Tick source for the live line. Injectable so wiring tests can drive the
@@ -68,30 +81,44 @@ const defaultTickScheduler: TickScheduler = {
 /**
  * Children restored from older snapshots may carry no decode timing; read it
  * from their session JSONL once at session start, never blocking the line.
- * These tasks settled long ago, so the reads run in parallel and single-attempt:
- * nothing is left to race, and retrying would only add latency to the paint.
+ * These tasks settled long ago, so the reads run single-attempt: the task
+ * record is long written, and retrying would only add latency to the paint.
+ *
+ * The reads ride a small pool rather than an unbounded Promise.all: a resumed
+ * session can restore dozens of children, and opening every session file at
+ * once is a burst the line never needed. Results are folded by task id, so
+ * completion order is irrelevant; a failed read leaves its child untimed
+ * instead of failing the rest. The caller's `isCurrent` check discards the
+ * reads if the session was replaced while they ran.
  */
-async function backfillChildTiming(state: MeterState, agentHome: string): Promise<boolean> {
-	const results = await Promise.all(
-		[...state.children.keys()]
-			.filter((taskId) => !state.childrenTiming.has(taskId))
-			.map(async (taskId) => ({ taskId, timing: await readChildTimingRetried(agentHome, taskId, { retries: 1 }) })),
-	);
+export async function backfillChildTiming(
+	state: MeterState,
+	readTiming: ChildTimingReader,
+	isCurrent: () => boolean,
+): Promise<boolean> {
+	const pending = [...state.children.keys()].filter((taskId) => !state.childrenTiming.has(taskId));
+	const results: Array<{ taskId: string; timing?: ChildTiming }> = [];
+	let cursor = 0;
+	const worker = async (): Promise<void> => {
+		while (cursor < pending.length) {
+			const taskId = pending[cursor]!;
+			cursor += 1;
+			const timing = await readTiming(taskId).catch(() => undefined);
+			results.push({ taskId, timing });
+		}
+	};
+	const workers = Math.min(BACKFILL_CONCURRENCY, pending.length);
+	await Promise.all(Array.from({ length: workers }, () => worker()));
+	// The session can be replaced while the reads run: a /new or /resume already
+	// reset the state, so folding now would resurrect the previous session's
+	// children into the fresh one.
+	if (!isCurrent()) return false;
 	let changed = false;
 	for (const { taskId, timing } of results) {
 		// The task can be revoked while we read; re-check before folding.
 		if (timing && setChildTiming(state, taskId, timing)) changed = true;
 	}
 	return changed;
-}
-
-interface AssistantEvent {
-	message: { role?: string; usage?: Partial<MeterState["parent"]> };
-	assistantMessageEvent?: { type?: string; delta?: string };
-}
-
-interface CompactEvent {
-	compactionEntry?: { usage?: Partial<MeterState["parent"]> };
 }
 
 interface ChildMetricsEvent {
@@ -154,6 +181,13 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 	let responsesSinceTimingPersist = 0;
 	/** Child session home, resolved once per session (mirrors gentle-pi). */
 	let agentHome: string | undefined;
+	/**
+	 * Session epoch, bumped by every session_start. Async work captures it before
+	 * its first await and compares it before folding: a /new or /resume inside a
+	 * disk-join retry window must not pour the previous session's child into the
+	 * fresh state, nor persist it there.
+	 */
+	let epoch = 0;
 	/** Live decode tails for running children; driven by the render cadence. */
 	const tails = new LiveChildTails();
 
@@ -234,6 +268,14 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 		// totals from the entries instead of stacking them onto the old fold.
 		resetState(state);
 		responsesSinceTimingPersist = 0;
+		// A stale cadence or tail from the previous session must not survive into
+		// this one: it would keep reading the old session's children into the
+		// fresh line. The epoch invalidates work already in flight (the settle
+		// path and the timing backfill below), which then discards its result.
+		stopTick();
+		tails.clear();
+		epoch += 1;
+		const sessionEpoch = epoch;
 		// A resumed or reloaded session must start from its full history, not
 		// from the moment this process came up.
 		let entries: readonly unknown[] | undefined;
@@ -264,10 +306,15 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 				// Timing stays live-only.
 			}
 		}
-		agentHome = resolveAgentHome();
+		const home = resolveAgentHome();
+		agentHome = home;
 		// Snapshots restored from older sessions (or persisted untimed) get their
 		// decode timing from disk, fire-and-forget: the line paints when it lands.
-		void backfillChildTiming(state, agentHome)
+		void backfillChildTiming(
+			state,
+			(taskId) => readChildTimingRetried(home, taskId, { retries: 1 }),
+			() => epoch === sessionEpoch,
+		)
 			.then((changed) => {
 				if (changed) paint(true);
 			})
@@ -278,6 +325,14 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 		// pattern) and stay inert unless the session targets their provider.
 		// Settings under the dantonio-pi-meter key add custom bearer sources
 		// on top of the built-in registry.
+		//
+		// getSettings() answers the merged global+project settings and the host
+		// exposes no global-only read; ctx.isProjectTrusted() cannot split the
+		// layers either, because an ordinary repository is trusted by default.
+		// A project row is therefore indistinguishable from a global one, so
+		// customUsageProviders refuses any row reusing a built-in provider id:
+		// that is the key-redirection a cloned repository could mount against a
+		// shipped adapter. Rows for other provider names still register.
 		try {
 			registerUsageSources(pi.events);
 			const settings = typeof pi.getSettings === "function" ? pi.getSettings() : undefined;
@@ -291,19 +346,17 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 		paint(true);
 	});
 
-	pi.on("message_update", async (event) => {
-		const update = event as AssistantEvent;
-		if (update.message?.role !== "assistant") return;
-		const payload = update.assistantMessageEvent;
-		if (payload?.type !== "text_delta" && payload?.type !== "thinking_delta" && payload?.type !== "toolcall_delta") return;
-		noteDelta(state, payload.delta?.length ?? 0, Date.now());
+	pi.on("message_update", async (event: MessageUpdateEvent) => {
+		if (event.message.role !== "assistant") return;
+		const payload = event.assistantMessageEvent;
+		if (payload.type !== "text_delta" && payload.type !== "thinking_delta" && payload.type !== "toolcall_delta") return;
+		noteDelta(state, payload.delta.length, Date.now());
 		ensureTick();
 	});
 
-	pi.on("message_end", async (event) => {
-		const update = event as AssistantEvent;
-		if (update.message?.role === "assistant") {
-			endParentResponse(state, update.message.usage, Date.now());
+	pi.on("message_end", async (event: MessageEndEvent) => {
+		if (event.message.role === "assistant") {
+			endParentResponse(state, event.message.usage, Date.now());
 			// Timing entries are cumulative and last-wins on fold, so one entry per
 			// cadence (plus the shutdown flush) restores the average without
 			// growing the session file by a block per response.
@@ -315,16 +368,28 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 			return;
 		}
 		// Summary tool results carry their own usage in canonical totals.
-		if (update.message?.role === "toolResult" && update.message.usage) {
-			addUsage(state.parent, update.message.usage);
+		if (event.message.role === "toolResult" && event.message.usage) {
+			addUsage(state.parent, event.message.usage);
 			paint(true);
 		}
 	});
 
 	// A fresh compaction's summary tokens land as a compaction entry in the
 	// session file; fold them as they happen so the line stays reconciled.
-	pi.on("session_compact", async (event) => {
-		const entry = (event as CompactEvent).compactionEntry;
+	pi.on("session_compact", async (event: SessionCompactEvent) => {
+		const entry = event.compactionEntry;
+		if (entry.usage) {
+			addUsage(state.parent, entry.usage);
+			paint(true);
+		}
+	});
+
+	// A tree-navigation summary is a branch_summary entry generated by its own
+	// LLM call: its usage lands only in that entry, never in a message_end.
+	// session_start's history fold already counts it on resume, so the live
+	// event folds it the same way and the line reconciles immediately.
+	pi.on("session_tree", async (event: SessionTreeEvent) => {
+		const entry = event.summaryEntry;
 		if (entry?.usage) {
 			addUsage(state.parent, entry.usage);
 			paint(true);
@@ -367,10 +432,17 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 		// (uptime ms, not epoch), so the settle edge must use the same clock;
 		// mixing in Date.now() once produced ~1.795e12 ms wall windows.
 		const settleAt = performance.now();
+		// The epoch this settle belongs to. A /new or /resume can replace the
+		// session while the disk join sleeps; its result must then be discarded
+		// instead of folded (and persisted) into the fresh state.
+		const settleEpoch = epoch;
 		// Decode timing comes from the child's session JSONL on disk; the host
 		// writes the task record right after this event, so the join retries a
 		// bounded number of times before degrading to an untimed child.
 		const timing = taskId !== undefined && agentHome !== undefined ? await readChildTimingRetried(agentHome, taskId, { retries: TIMING_SETTLE_RETRIES }) : undefined;
+		// The session was replaced while the join ran: this task belongs to the
+		// previous session, which its own session_start already reset.
+		if (settleEpoch !== epoch) return;
 		// The task settled: its live tail ends here even if the status
 		// notification raced ahead of or behind this event.
 		const wasLive = tails.untrack(event?.taskId ?? "");
@@ -382,6 +454,15 @@ export default function meterExtension(pi: ExtensionAPI, scheduler: TickSchedule
 		paint(true);
 	});
 
+	// Verified against the installed gentle-pi 5.1.0 source: this topic carries
+	// the LOCAL SESSION id, not a task id — lib/runtime-metrics-children.ts:9
+	// ("Contains only the local session join") and both listeners, which compare
+	// the payload to ctx.sessionManager.getSessionId()
+	// (extensions/runtime-metrics.ts:56 with live.id set at :65, and
+	// extensions/gentle-agents.ts:1002 via activeSessionId()). No task id is
+	// emitted, so the string is still read as a best-effort task id and the
+	// tombstone is written only for a child this handler actually dropped: a
+	// session id matches no stored task, so nothing is appended for it.
 	pi.events?.on?.(CHILD_METRICS_REVOKED, (taskId: unknown) => {
 		tails.untrack(typeof taskId === "string" ? taskId : "");
 		if (typeof taskId !== "string" || !dropChild(state, taskId)) return;

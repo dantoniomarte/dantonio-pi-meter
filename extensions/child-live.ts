@@ -7,6 +7,8 @@
  * partial line); new timed assistant messages enter a last-five rolling
  * window, and the aggregate rate is total windowed output over total windowed
  * duration across running children — sum over sum, never a mean of rates.
+ * A child's first attach starts inside the last 64 KiB of its file, so a long
+ * running session is not replayed from byte 0 for a five-message window.
  *
  * All reads are best-effort: a missing file or an unreadable line degrades to
  * "no rate", never to an invented number.
@@ -46,8 +48,17 @@ const WINDOW = 5;
 const MAX_REMAINDER = 1_048_576;
 /** Path-resolution attempts before a child degrades to "no live rate". */
 const MAX_PATH_ATTEMPTS = 40;
-/** Per-tick read cap so one pathological file cannot stall the line. */
-const MAX_READ_BYTES = 8 * 1_048_576;
+/**
+ * Per-read byte cap: a tick reads at most this much, and a session file above
+ * it is never buffered whole (the timing join in child-sessions shares it).
+ */
+export const MAX_READ_BYTES = 8 * 1_048_576;
+/**
+ * First attach looks back at most this far. Only the newest messages can enter
+ * the last-WINDOW rolling window, so replaying a long child's whole history
+ * would cost reads whose lines the window drops anyway.
+ */
+const FIRST_ATTACH_BYTES = 64 * 1024;
 
 interface TailState {
 	path?: string;
@@ -55,13 +66,47 @@ interface TailState {
 	offset: number;
 	/** Undecoded bytes of the line still arriving. */
 	remainder: Buffer;
+	/**
+	 * True once the tail positioned itself on its first stat. A truncation reset
+	 * re-reads from the start of the rewritten file; only the very first attach
+	 * to a long history starts at its end.
+	 */
+	primed: boolean;
 	window: TimedMessage[];
 	/** Last seen mtime, to detect truncate-and-rewrite at the same size. */
 	mtimeMs?: number;
 	resolvePath: PathResolver;
+	/**
+	 * True while one read of this child is in flight. It lives on the tail, not
+	 * on the instance: a handle that never settles must hold up its own child
+	 * only, and untracking that child drops the flag with the rest of its state.
+	 */
+	reading: boolean;
 }
 
 type PathResolver = () => Promise<string | null | undefined>;
+
+/** The slice of a file handle a tail needs; a test can wrap it to hold a read. */
+export interface TailFileHandle {
+	stat(): Promise<{ size: number; mtimeMs: number }>;
+	read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
+	close(): Promise<void>;
+}
+
+/** Opens one child session file for reading. */
+export type TailOpener = (path: string) => Promise<TailFileHandle>;
+
+const defaultOpenFile: TailOpener = (path) => open(path, "r");
+
+/** Knobs for the incremental reads. */
+export interface LiveChildTailsOptions {
+	/**
+	 * Injectable file opener: the default opens the session file read-only.
+	 * Tests wrap the handle to hold one read in flight, which is the only way
+	 * to observe a tick that starts while the previous one is still reading.
+	 */
+	openFile?: TailOpener;
+}
 
 /**
  * Incremental JSONL tails for running children. The meter drives `tick()` on
@@ -70,11 +115,16 @@ type PathResolver = () => Promise<string | null | undefined>;
  */
 export class LiveChildTails {
 	private tails = new Map<string, TailState>();
+	private readonly openFile: TailOpener;
+
+	constructor(options: LiveChildTailsOptions = {}) {
+		this.openFile = options.openFile ?? defaultOpenFile;
+	}
 
 	/** Start tailing one running child. Returns false if already tracked. */
 	track(taskId: string, resolvePath: PathResolver): boolean {
 		if (this.tails.has(taskId)) return false;
-		this.tails.set(taskId, { pathAttempts: 0, offset: 0, remainder: Buffer.alloc(0), window: [], resolvePath });
+		this.tails.set(taskId, { pathAttempts: 0, offset: 0, remainder: Buffer.alloc(0), window: [], primed: false, resolvePath, reading: false });
 		return true;
 	}
 
@@ -107,27 +157,77 @@ export class LiveChildTails {
 	/**
 	 * Read every tracked child's new lines once. Returns true when any timed
 	 * message was counted (so the caller repaints), false otherwise.
+	 *
+	 * Re-entrancy: the meter fires this on a 250 ms cadence without awaiting it,
+	 * so a slow read can still be in flight when the next beat arrives. Two
+	 * overlapping reads of one child would read the same offset (it only
+	 * advances once an awaited read returns), pushing the same lines into the
+	 * window twice and inflating the child rate, and would each add their own
+	 * byte count onto the offset, leaving it past a line boundary.
+	 *
+	 * The guard is therefore per child, never per instance: a beat skips exactly
+	 * the children whose previous read is still in flight and reads the rest. A
+	 * read that never settles — a hung FUSE/NFS-style handle — consequently
+	 * holds up only its own child; every other child, including one tracked
+	 * after it, keeps reading on the next beat, and untracking or clearing the
+	 * stalled child drops the tail and with it the stall. A read is also skipped,
+	 * never queued: awaiting the pending one and re-reading would stack a read
+	 * burst per slow disk, while a skip loses nothing, because the offset only
+	 * advances on completed reads, so the next beat still sees every byte this
+	 * one skipped, and the pending read reports (and repaints) on its own when it
+	 * lands. Each read reports into its child's tail, and a read that lands after
+	 * that child was untracked, cleared or re-tracked no longer finds its tail
+	 * tracked: it is discarded, so a stale line can never reach a window and an
+	 * offset can never advance twice.
 	 */
 	async tick(): Promise<boolean> {
 		let changed = false;
 		for (const [taskId, tail] of [...this.tails]) {
+			// This child is still reading: skip it alone, never the whole beat.
+			if (tail.reading) continue;
+			tail.reading = true;
 			try {
-				changed = (await this.tickOne(taskId, tail)) || changed;
+				if (await this.tickOne(taskId, tail)) changed = true;
 			} catch {
-				// A vanished or unreadable file resets the child's window; its
-				// rate simply stops contributing until new lines arrive.
-				tail.offset = 0;
-				tail.remainder = Buffer.alloc(0);
-				tail.window = [];
+				// A vanished or unreadable file resets the child's window; its rate
+				// simply stops contributing until new lines arrive.
+				this.resetTail(tail);
+			} finally {
+				// Cleared on every path this run can reach, a thrown read included,
+				// so the child reads again on the next beat. A read that never
+				// settles never reaches this point, and does not need to: the only
+				// thing waiting on it is this child.
+				tail.reading = false;
 			}
 		}
 		return changed;
+	}
+
+	/**
+	 * Drop a tail's decoded state, keeping its path, its read attempts and its
+	 * first-attach marker: a truncation reset re-reads the rewritten file from
+	 * its start and must never jump to the tail again.
+	 */
+	private resetTail(tail: TailState): void {
+		tail.offset = 0;
+		tail.remainder = Buffer.alloc(0);
+		tail.window = [];
+	}
+
+	/**
+	 * True while this read still belongs to a tracked child. Untracking,
+	 * clearing or re-tracking a child replaces or removes its tail, so a read
+	 * that lands afterwards can tell that its result is no longer wanted.
+	 */
+	private isTracked(taskId: string, tail: TailState): boolean {
+		return this.tails.get(taskId) === tail;
 	}
 
 	private async tickOne(taskId: string, tail: TailState): Promise<boolean> {
 		if (tail.path === undefined) {
 			tail.pathAttempts += 1;
 			const path = await tail.resolvePath();
+			if (!this.isTracked(taskId, tail)) return false;
 			if (typeof path !== "string" || path.length === 0) {
 				// Bounded retries: the launch record should gain its sessionPath
 				// within moments; a child that never resolves degrades off.
@@ -135,20 +235,26 @@ export class LiveChildTails {
 				return false;
 			}
 			tail.path = path;
-			tail.offset = 0;
-			tail.remainder = Buffer.alloc(0);
-			tail.window = [];
+			this.resetTail(tail);
 		}
-		const handle = await open(tail.path, "r");
+		const handle = await this.openFile(tail.path);
 		try {
 			const stat = await handle.stat();
+			// Checked after every await: a read that outlived its child must not
+			// touch the tail it was reading.
+			if (!this.isTracked(taskId, tail)) return false;
 			const size = stat.size;
-			if (size < tail.offset || (size <= tail.offset && tail.mtimeMs !== undefined && stat.mtimeMs !== tail.mtimeMs)) {
+			if (!tail.primed) {
+				// First attach to a child that may already be long: start near the end
+				// of the file instead of replaying a history the window cannot hold.
+				// The remainder stays empty, so a line cut by the window start parses
+				// as the fragment it is and is skipped — never decoded as a message.
+				tail.offset = Math.max(0, size - FIRST_ATTACH_BYTES);
+				tail.primed = true;
+			} else if (size < tail.offset || (size <= tail.offset && tail.mtimeMs !== undefined && stat.mtimeMs !== tail.mtimeMs)) {
 				// Truncated, or truncated and rewritten at the same size: start
 				// over instead of reading garbage or missing the rewrite.
-				tail.offset = 0;
-				tail.remainder = Buffer.alloc(0);
-				tail.window = [];
+				this.resetTail(tail);
 			}
 			tail.mtimeMs = stat.mtimeMs;
 			const length = Math.min(size - tail.offset, MAX_READ_BYTES);
@@ -158,6 +264,7 @@ export class LiveChildTails {
 			// length: a short read would otherwise skip bytes and desync every
 			// later line at an arbitrary offset.
 			const { bytesRead } = await handle.read(buffer, 0, length, tail.offset);
+			if (!this.isTracked(taskId, tail)) return false;
 			if (bytesRead <= 0) return false;
 			tail.offset += bytesRead;
 			let changed = false;
