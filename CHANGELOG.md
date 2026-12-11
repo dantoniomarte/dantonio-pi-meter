@@ -32,6 +32,8 @@ Audit remediation (Gitea issues #11-#16): security hardening, meter correctness 
 - A custom provider row answers its configured provider id instead of the reused mapper's built-in one, and only renames a plan line the mapper itself prefixed with that built-in name.
 - The unique-local gate requires a complete fc00::/7 first hextet, so `fda::1` and `fc1::1` (0x0fda, 0x0fc1) are public space and no longer let `allowInsecure` carry the API key to a plaintext public host.
 - A response that streamed text and then ended without reported output no longer adds its generation time with zero tokens, so an aborted turn stops biasing the session average down.
+- The child session file is opened non-blocking and judged by `fstat` on the open handle, so a path swapped for a FIFO between the check and the open can no longer block the meter.
+- Custom usage rows whose provider names differ only by case are duplicates: the second is dropped with the existing diagnostic and the first keeps its configured spelling.
 
 ## [0.6.1] - 2026-12-09
 
