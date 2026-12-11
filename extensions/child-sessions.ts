@@ -14,12 +14,16 @@
  *
  * All reads are best-effort: any missing or malformed input degrades to "no
  * timing" and the child still counts its relay-reported tokens. The session
- * JSONL is read under a cap: it is stat'ed first, skipped when it is not a
- * regular file or larger than the shared read cap, and then read no further
- * than its stat'ed size. The task record is the host's own small join file.
+ * JSONL is read under a cap: the path is opened non-blocking, the open handle
+ * is `fstat`-ed, and the file is skipped unless that handle is a regular file
+ * no larger than the shared read cap — so the verdict describes the file that
+ * is actually read, and a `sessionPath` swapped for a fifo cannot block the
+ * reader. Reads never go past the `fstat`-ed size. The task record is the
+ * host's own small join file.
  */
 
-import { open, readFile, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { MAX_READ_BYTES, parseTimedLine } from "./child-live.ts";
@@ -81,24 +85,70 @@ async function readTaskSessionPath(agentHome: string, taskId: string): Promise<s
 }
 
 /**
- * Read at most `size` bytes from the start of a file and decode them as UTF-8.
- * The stat'ed size bounds the buffer, so a child still writing after the stat
- * cannot make this read more than the cap already allowed.
+ * Read at most `size` bytes from the start of an open file and decode them as
+ * UTF-8. The caller's `fstat`-ed size bounds the buffer, so a child still
+ * writing after the open cannot make this read more than the cap allowed.
  */
-async function readBoundedText(path: string, size: number): Promise<string> {
-	const handle = await open(path, "r");
-	try {
-		const buffer = Buffer.allocUnsafe(size);
-		let read = 0;
-		while (read < size) {
-			const { bytesRead } = await handle.read(buffer, read, size - read, read);
-			if (bytesRead <= 0) break;
-			read += bytesRead;
-		}
-		return buffer.subarray(0, read).toString("utf8");
-	} finally {
-		await handle.close();
+async function readBoundedText(handle: FileHandle, size: number): Promise<string> {
+	const buffer = Buffer.allocUnsafe(size);
+	let read = 0;
+	while (read < size) {
+		const { bytesRead } = await handle.read(buffer, read, size - read, read);
+		if (bytesRead <= 0) break;
+		read += bytesRead;
 	}
+	return buffer.subarray(0, read).toString("utf8");
+}
+
+/**
+ * Read-only, plus non-blocking where the platform has it. The non-blocking bit
+ * is what makes a fifo safe to open: `open` on a fifo nobody writes to waits
+ * for a writer to appear, which is exactly the hang the regular-file gate is
+ * there to prevent. For a regular file it changes nothing about the read.
+ */
+const SESSION_OPEN_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+
+/**
+ * Read one session file under the shared byte cap, judging the file that is
+ * actually read rather than the path sampled earlier.
+ *
+ * Stat'ing the path and opening it afterwards leaves a window in which the
+ * name can be replaced — by a fifo, say — and `open` would then block on a
+ * writer that never comes, reintroducing the hang the regular-file check
+ * exists to prevent. So this opens the path non-blocking and `fstat`s that
+ * same handle: the kind, the size and the bytes all describe one file, and a
+ * fifo answers `undefined` instead of waiting. Opening still has to be
+ * best-effort, so the handle is closed on every path, close failures included.
+ */
+async function readCappedSessionFile(path: string): Promise<string | undefined> {
+	let handle: FileHandle | undefined;
+	try {
+		handle = await open(path, SESSION_OPEN_FLAGS);
+		const info = await handle.stat();
+		// A directory, socket or device named by a malformed record is skipped
+		// instead of read; no second look at the path is needed or wanted.
+		if (!info.isFile()) return undefined;
+		// Above the cap the file is not a session log this extension can honestly
+		// join: no timing beats buffering megabytes to find a few assistant lines.
+		if (info.size > MAX_READ_BYTES) return undefined;
+		return await readBoundedText(handle, info.size);
+	} catch {
+		return undefined;
+	} finally {
+		// A close that fails must not turn a skipped file into a thrown read.
+		await handle?.close().catch(() => {});
+	}
+}
+
+/** Knobs for one timing read. */
+export interface ChildTimingReadOptions {
+	/**
+	 * Runs once the session path is resolved and immediately before it is
+	 * opened. A path is only a name: what it pointed at when the task record was
+	 * written may already be something else by then. Tests use this hook to put
+	 * a change in that gap on purpose.
+	 */
+	beforeOpen?: (path: string) => void | Promise<void>;
 }
 
 /**
@@ -107,30 +157,18 @@ async function readBoundedText(path: string, size: number): Promise<string> {
  * the timing itself is missing — an untimed child, never a guess. Unsafe task
  * ids never touch the filesystem, and a `sessionPath` that is not a regular
  * file (or is larger than the shared read cap) is skipped unread instead of
- * buffered whole.
+ * buffered whole, judged on the handle that was opened.
  */
-export async function readChildTiming(agentHome: string, taskId: string): Promise<ChildTiming | undefined> {
+export async function readChildTiming(
+	agentHome: string,
+	taskId: string,
+	options: ChildTimingReadOptions = {},
+): Promise<ChildTiming | undefined> {
 	const sessionPath = await readTaskSessionPath(agentHome, taskId);
 	if (typeof sessionPath !== "string") return undefined;
-	let size: number;
-	try {
-		const info = await stat(sessionPath);
-		// A directory, socket or device named by a malformed record is skipped
-		// instead of opened: a fifo would block the reader, not fail it.
-		if (!info.isFile()) return undefined;
-		size = info.size;
-	} catch {
-		return undefined;
-	}
-	// Above the cap the file is not a session log this extension can honestly
-	// join: no timing beats buffering megabytes to find a few assistant lines.
-	if (size > MAX_READ_BYTES) return undefined;
-	let text: string;
-	try {
-		text = await readBoundedText(sessionPath, size);
-	} catch {
-		return undefined;
-	}
+	await options.beforeOpen?.(sessionPath);
+	const text = await readCappedSessionFile(sessionPath);
+	if (text === undefined) return undefined;
 	const timing = parseTimedMessages(text);
 	return timing.generationMs > 0 && timing.timedOutput > 0 ? timing : undefined;
 }

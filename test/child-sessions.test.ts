@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { parseTimedMessages, readChildTiming, readChildTimingRetried, resolveAgentHome, type ChildTiming } from "../extensions/child-sessions.ts";
 import { MAX_READ_BYTES } from "../extensions/child-live.ts";
@@ -273,7 +274,120 @@ test("a sessionPath that is not a regular file is skipped", async () => {
 	}
 });
 
+// --- disk join: non-regular files never block the read (Gitea #20 R1) --------
+
+/**
+ * A read that regressed into a blocking `open` on a FIFO never settles, so the
+ * budget below is what turns that hang into a reported failure instead of a
+ * stuck test file.
+ */
+const FIFO_READ_BUDGET_MS = 2_000;
+
+/** Sentinel for a read that did not answer inside its budget. */
+const BLOCKED = Symbol("blocked");
+
+/** Await `work` for at most `ms`, reporting a read that never settles. */
+async function within<T>(work: Promise<T>, ms: number): Promise<T | typeof BLOCKED> {
+	let timer: NodeJS.Timeout | undefined;
+	const budget = new Promise<typeof BLOCKED>((resolve) => {
+		timer = setTimeout(() => resolve(BLOCKED), ms);
+	});
+	try {
+		return await Promise.race([work, budget]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** Create a FIFO at `path`; false when the platform has no mkfifo. */
+function mkfifo(path: string): boolean {
+	return spawnSync("mkfifo", [path]).status === 0;
+}
+
+/**
+ * Unblock a reader that a regression left waiting in `open(fifo)`: a writer
+ * open completes the pending reader. The timeout bounds the attempt, so this
+ * cleanup cannot hang either. Without it the failure would be reported while
+ * one libuv threadpool thread stayed blocked, which is enough to keep the test
+ * process from ever exiting.
+ */
+function releaseBlockedFifoReader(path: string): void {
+	spawnSync("sh", ["-c", 'exec 3>"$1"', "sh", path], { timeout: 3_000 });
+}
+
+test("a FIFO sessionPath answers undefined without blocking the read", { timeout: 15_000 }, async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const agentHome = join(dir, "agent");
+	const fifo = join(agentHome, "gentle-agents", "sessions", "task-1.jsonl");
+	mkdirSync(dirname(fifo), { recursive: true });
+	if (!mkfifo(fifo)) {
+		t.skip("mkfifo is unavailable on this platform");
+		return;
+	}
+	writeTaskRecord(agentHome, "task-1", fifo);
+	const outcome = await within(readChildTiming(agentHome, "task-1"), FIFO_READ_BUDGET_MS);
+	if (outcome === BLOCKED) {
+		releaseBlockedFifoReader(fifo);
+		assert.fail("readChildTiming blocked on a FIFO instead of answering undefined");
+	}
+	assert.equal(outcome, undefined);
+});
+
+test("the verdict is about the file that is opened, not the path sampled earlier", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const agentHome = join(dir, "agent");
+	const sessionFile = writeTaskSession(agentHome, "task-1", assistantLine(100, 2_000));
+	const fifo = `${sessionFile}.fifo`;
+	if (!mkfifo(fifo)) {
+		t.skip("mkfifo is unavailable on this platform");
+		return;
+	}
+	// The whole hazard in one call: the record names a regular file, and by the
+	// time that name is opened it is a FIFO. A stat-then-open read trusts the
+	// earlier sample and blocks on a pipe that never gets a writer; a read that
+	// opens first and fstats that handle answers for the file it actually has.
+	const timing = await readChildTiming(agentHome, "task-1", {
+		beforeOpen: (path) => {
+			renameSync(fifo, path);
+		},
+	});
+	assert.equal(timing, undefined);
+});
+
+test("regular-file timing values are unchanged by the open-based read", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const agentHome = join(dir, "agent");
+	writeTaskSession(agentHome, "task-1", [assistantLine(100, 2_000), assistantLine(50, 1_000)].join("\n"));
+	const expected = { generationMs: 3_000, timedOutput: 150 };
+	assert.deepEqual(await readChildTiming(agentHome, "task-1"), expected);
+	const counter = countingSleep();
+	assert.deepEqual(await readChildTimingRetried(agentHome, "task-1", { sleep: counter.sleep }), expected);
+	assert.equal(counter.calls(), 0); // timing on the first attempt, no retry
+});
+
+test("a session file exactly at the read cap is still read", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meter-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const agentHome = join(dir, "agent");
+	const firstLine = `${assistantLine(100, 2_000)}\n`;
+	// The cap is inclusive: one byte more is refused (the test above), exactly
+	// the cap is a session log this extension can still join.
+	const sessionFile = writeTaskSession(agentHome, "task-1", firstLine + "\n".repeat(MAX_READ_BYTES - firstLine.length));
+	assert.equal(statSync(sessionFile).size, MAX_READ_BYTES);
+	assert.deepEqual(await readChildTiming(agentHome, "task-1"), { generationMs: 2_000, timedOutput: 100 });
+});
+
 // --- disk join: bounded retry (Gitea issue #6) -------------------------------
+
+/** Write a task record naming an already-created session path. */
+function writeTaskRecord(agentHome: string, taskId: string, sessionPath: string): void {
+	const tasks = join(agentHome, "gentle-agents", "tasks");
+	mkdirSync(tasks, { recursive: true });
+	writeFileSync(join(tasks, `${taskId}.json`), JSON.stringify({ task: { id: taskId, sessionPath } }));
+}
 
 /** Write a task record pointing at a session JSONL and return the JSONL path. */
 function writeTaskSession(agentHome: string, taskId: string, sessionText: string): string {
@@ -281,9 +395,7 @@ function writeTaskSession(agentHome: string, taskId: string, sessionText: string
 	mkdirSync(sessions, { recursive: true });
 	const sessionFile = join(sessions, `${taskId}.jsonl`);
 	writeFileSync(sessionFile, sessionText);
-	const tasks = join(agentHome, "gentle-agents", "tasks");
-	mkdirSync(tasks, { recursive: true });
-	writeFileSync(join(tasks, `${taskId}.json`), JSON.stringify({ task: { id: taskId, sessionPath: sessionFile } }));
+	writeTaskRecord(agentHome, taskId, sessionFile);
 	return sessionFile;
 }
 
