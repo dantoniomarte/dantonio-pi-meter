@@ -28,6 +28,7 @@ Audit remediation (Gitea issues #11-#16): security hardening, meter correctness 
 - The torogoz plan line rounds a fractional `window_days` value instead of printing `7.4d`.
 - OpenRouter plan totals saturate at 1e15 credits, so a broken payload renders a bounded amount instead of `$1e+308` or `$Infinity`.
 - A custom provider row answers its configured provider id instead of the reused mapper's built-in one, and only renames a plan line the mapper itself prefixed with that built-in name.
+- The unique-local gate requires a complete fc00::/7 first hextet, so `fda::1` and `fc1::1` (0x0fda, 0x0fc1) are public space and no longer let `allowInsecure` carry the API key to a plaintext public host.
 - A response that streamed text and then ended without reported output no longer adds its generation time with zero tokens, so an aborted turn stops biasing the session average down.
 
 ## [0.6.1] - 2026-12-09

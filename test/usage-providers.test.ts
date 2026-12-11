@@ -657,6 +657,42 @@ test("allowInsecure accepts IPv6 loopback and unique-local literals", () => {
 	assert.deepEqual(parsed.map((c) => c.provider), ["v6-loopback", "v6-fc", "v6-fd"]);
 });
 
+test("allowInsecure rejects a short or zero-padded first hextet that is not fc00::/7", () => {
+	// fc00::/7 requires a full first hextet in fc00-fdff. `fda::1` is 0x0fda and
+	// `fc1::1` is 0x0fc1: the leading bit pattern is 00001111, so both are public
+	// space. The URL parser strips leading zeros inside a hextet, which turns
+	// `0fda::1` into `fda::1` and `0fc0::1` into `fc0::1`: the gate must read the
+	// whole four-digit hextet, never a prefix of it.
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [
+				{ provider: "short-fda", url: "http://[fda::1]/", allowInsecure: true, style: "openrouter" },
+				{ provider: "padded-fda", url: "http://[0fda::1]/", allowInsecure: true, style: "openrouter" },
+				{ provider: "short-fc1", url: "http://[fc1::1]/", allowInsecure: true, style: "openrouter" },
+				{ provider: "padded-fc0", url: "http://[0fc0::1]/", allowInsecure: true, style: "openrouter" },
+			],
+		});
+		assert.deepEqual(parsed, []);
+		assert.equal(warn.mock.calls.length, 4, "every rejected row still warns");
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("allowInsecure still accepts every canonical fc00::/7 hextet", () => {
+	// The full-hextet rule must not narrow the range: fc00-fdff is unique-local.
+	const parsed = customUsageProviders({
+		usageProviders: [
+			{ provider: "low-fc", url: "http://[fc00::1]/", allowInsecure: true, style: "openrouter" },
+			{ provider: "low-fd", url: "http://[fd00::1]/", allowInsecure: true, style: "openrouter" },
+			{ provider: "high-fd", url: "http://[fdff::1]/", allowInsecure: true, style: "openrouter" },
+			{ provider: "long-fd", url: "http://[fd12:3456::1]/", allowInsecure: true, style: "openrouter" },
+		],
+	});
+	assert.deepEqual(parsed.map((c) => c.provider), ["low-fc", "low-fd", "high-fd", "long-fd"]);
+});
+
 test("allowInsecure reads an IPv4-mapped literal as the v4 address it carries", () => {
 	// The URL parser serializes ::ffff:a.b.c.d as hex groups (::ffff:a00:1).
 	const parsed = customUsageProviders({

@@ -114,8 +114,13 @@ function isPrivateIpv4(hostname: string): boolean {
 function isPrivateIpv6(literal: string): boolean {
 	if (literal === "::1") return true;
 	// fc00::/7 unique-local: the leading seven bits are 1111110, so the first
-	// byte is 0xfc or 0xfd. Link-local fe80::/10 stays public for this purpose.
-	if (/^f[cd][0-9a-f]{0,2}:/.test(literal)) return true;
+	// byte is 0xfc or 0xfd. The hextet must be complete and four digits long:
+	// `fda::1` is 0x0fda and `fc1::1` is 0x0fc1, so their first byte is 0x0f and
+	// they are ordinary public space. The URL parser strips leading zeros inside
+	// a hextet (`0fda::1` serializes as `fda::1`), never the digits that make it
+	// four characters, so requiring {2} trailing digits pins the whole hextet.
+	// Link-local fe80::/10 stays public for this purpose.
+	if (/^f[cd][0-9a-f]{2}:/.test(literal)) return true;
 	// An IPv4-mapped address (::ffff:a.b.c.d) carries a v4 host, so it inherits
 	// the v4 verdict; the URL parser serializes it as two trailing hex groups.
 	const mapped = literal.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
