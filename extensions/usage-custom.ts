@@ -191,11 +191,16 @@ export function customUsageProviders(raw: unknown): CustomUsageProviderConfig[] 
 			warnDropped(provider, "shadows a built-in provider");
 			continue;
 		}
-		if (seen.has(provider)) {
+		// Duplicate detection folds case: the shell may resolve provider ids to a
+		// single case, so `MyRouter` and `myrouter` name the same provider. The
+		// first row wins and keeps exactly the spelling it was configured with;
+		// only the registry key is folded.
+		const folded = provider.toLowerCase();
+		if (seen.has(folded)) {
 			warnDropped(provider, "duplicate provider name");
 			continue;
 		}
-		seen.add(provider);
+		seen.add(folded);
 		parsed.push({ provider, url: row.url as string, style: row.style as CustomUsageStyle, allowInsecure: row.allowInsecure === true });
 	}
 	return parsed;

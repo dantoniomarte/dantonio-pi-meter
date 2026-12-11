@@ -773,6 +773,67 @@ test("the shadow guard compares provider ids case-insensitively", () => {
 	}
 });
 
+// --- case-variant custom rows are duplicates (Gitea #20 R2) ----------------
+
+/** Every console.warn message that carries the duplicate diagnostic. */
+function duplicateWarnings(warn: { mock: { calls: Array<{ arguments: unknown[] }> } }): string[] {
+	return warn.mock.calls.map((c) => String(c.arguments[0])).filter((message) => message.includes("duplicate provider name"));
+}
+
+test("a custom row that differs only by case from an earlier row is a duplicate", () => {
+	// The shell may resolve provider ids to one case, so `MyRouter` and
+	// `myrouter` would name the same provider. The later row never registers,
+	// and the first row keeps exactly the spelling it was configured with.
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [
+				{ provider: "MyRouter", url: "https://a.example/v1/usage", style: "usage_summary" },
+				{ provider: "myrouter", url: "https://b.example/v1/usage", style: "usage_summary" },
+			],
+		});
+		assert.deepEqual(parsed.map((c) => c.provider), ["MyRouter"], "the first row wins with its configured spelling");
+		const duplicates = duplicateWarnings(warn);
+		assert.equal(duplicates.length, 1, "the dropped row warns once");
+		assert.ok(duplicates[0].includes("myrouter"), duplicates[0]);
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("a case-variant duplicate keeps the first row's spelling even when it is lower case", () => {
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [
+				{ provider: "myrouter", url: "https://a.example/v1/usage", style: "usage_summary" },
+				{ provider: "MyRouter", url: "https://b.example/v1/usage", style: "usage_summary" },
+			],
+		});
+		assert.deepEqual(parsed.map((c) => c.provider), ["myrouter"], "the first row wins with its configured spelling");
+		assert.equal(duplicateWarnings(warn).length, 1, "the dropped row warns once");
+	} finally {
+		warn.mock.restore();
+	}
+});
+
+test("custom rows that differ by more than case both register", () => {
+	// Folding the duplicate guard must not collapse distinct provider ids.
+	const warn = mock.method(console, "warn");
+	try {
+		const parsed = customUsageProviders({
+			usageProviders: [
+				{ provider: "MyRouter", url: "https://a.example/v1/usage", style: "usage_summary" },
+				{ provider: "MyRouter2", url: "https://b.example/v1/usage", style: "usage_summary" },
+			],
+		});
+		assert.deepEqual(parsed.map((c) => c.provider), ["MyRouter", "MyRouter2"]);
+		assert.deepEqual(duplicateWarnings(warn), [], "no row is dropped as a duplicate");
+	} finally {
+		warn.mock.restore();
+	}
+});
+
 test("the shadow guard names exactly the providers this package registers", () => {
 	const emitted: string[] = [];
 	registerUsageSources({ emit: (_event, payload) => emitted.push((payload as { provider: string }).provider) });
