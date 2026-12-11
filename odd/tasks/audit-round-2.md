@@ -97,3 +97,16 @@ excluded, because the host exposes settings only merged) → owner decision:
 accept and document, recorded in README. The #13 R3 finding — the revoked event
 payload carries a local session id and has no emitter in the installed host —
 is documented in README as well, alongside the tombstone that tests do exercise.
+
+L3: Delivered. PR #17 merged into master as 370f5c1 and the GitHub mirror
+carries the same merge (PR #2 merged). Issues #11-#16 are closed with a
+comment each. The installed Gentle Shell clone was fast-forwarded to 370f5c1
+(version 0.7.0) and its meter.ts import was verified with a temporary peer-dep
+symlink that was removed afterwards. Full-range native review follow-up: the
+range review was abandoned after the reviewer models torogoz/ergo, glm-5.3 and
+deepseek-v4.1-flash-1017 each exhausted 100% of their output budget on
+reasoning without emitting a verdict (even a 448-line/13k-token slice), and a
+final routing change did not alter that; the security commit 5dd8f20 keeps its
+approved receipt review-6a9c340cfca7d02a with advisories resolved in 81c82ca.
+The full-range review remains pending until the review-risk/review-reliability
+routing emits verdicts.
