@@ -56,6 +56,14 @@ const STYLES: Record<CustomUsageStyle, (payload: unknown, now: number) => Return
 export const BUILT_IN_USAGE_PROVIDERS: readonly string[] = ["opencode", "openrouter", "torogoz"];
 
 /**
+ * The same ids folded to lower case for the shadow guard only. A settings row
+ * is matched case-insensitively (a shell that normalizes provider ids would
+ * otherwise let `OpenRouter` shadow the built-in `openrouter` registration),
+ * but the configured spelling is what a valid row keeps and registers under.
+ */
+const BUILT_IN_USAGE_PROVIDERS_FOLDED = new Set(BUILT_IN_USAGE_PROVIDERS.map((id) => id.toLowerCase()));
+
+/**
  * https-only URL gate: a pasted config row must never send the provider's
  * API key over plaintext or to credentials embedded in the URL itself.
  * `allowInsecure` is the explicit opt-out for a LAN gateway.
@@ -179,7 +187,7 @@ export function customUsageProviders(raw: unknown): CustomUsageProviderConfig[] 
 		// host hands extensions the merged global+project settings), and the id is
 		// how the shell resolves the API key. A row reusing a built-in id would
 		// therefore redirect that provider's key to its own url, so it is dropped.
-		if (BUILT_IN_USAGE_PROVIDERS.includes(provider)) {
+		if (BUILT_IN_USAGE_PROVIDERS_FOLDED.has(provider.toLowerCase())) {
 			warnDropped(provider, "shadows a built-in provider");
 			continue;
 		}
